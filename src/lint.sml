@@ -58,104 +58,102 @@ struct
   fun qualHead s =
     case dotIndex s of SOME i => String.substring (s, 0, i) | NONE => s
 
-  (* SML basis pervasives: bare identifiers that resolve to the top-level basis
-     and therefore can never have come from an `open`. Omissions are SAFE -
-     they only reduce the recall of the dead-open rule, never its precision. *)
-  val pervasive =
-    [ "+", "-", "*", "/", "div", "mod", "quot", "rem", "~", "abs",
-      "<", ">", "<=", ">=", "=", "<>", "::", "@", "^", "o", "!", ":=",
-      "before", "ignore", "true", "false", "nil", "NONE", "SOME",
-      "LESS", "EQUAL", "GREATER", "ref",
-      "print", "map", "app", "foldl", "foldr", "rev", "length", "hd", "tl",
-      "null", "explode", "implode", "concat", "size", "substring", "str",
-      "ord", "chr", "not", "real", "floor", "ceil", "round", "trunc",
-      "valOf", "isSome", "getOpt", "vector", "use", "exnName", "exnMessage" ]
+  (* Bare identifiers that no structure can export, because the Definition
+     forbids rebinding them. Every other name, `length` or `+` included, may
+     come from an `open`. *)
+  val fixedIds = ["=", "true", "false", "nil", "::", "ref"]
 
   val builtinCons =
     ["true", "false", "nil", "NONE", "SOME", "LESS", "EQUAL", "GREATER",
      "ref", "::"]
 
   (* ----------------------------------------------------------------- *)
-  (* deep collectors: every dec node and every exp node in the program *)
+  (* deep collectors: every dec node, and every exp node paired with    *)
+  (* the datatypes in scope there (innermost first)                    *)
   (* ----------------------------------------------------------------- *)
 
-  fun caExp (e, (ds, es)) =
+  fun caExp env (e, (ds, es)) =
     let
-      val es = e :: es
+      val es = (e, env) :: es
       val acc = (ds, es)
     in
       case expNode e of
         ELit _ => acc
       | EVar _ => acc
       | ESelector _ => acc
-      | ETuple xs => caList (xs, acc)
-      | EList xs => caList (xs, acc)
-      | ERecord fs => caList (List.map #2 fs, acc)
-      | ESeq xs => caList (xs, acc)
-      | EApp (a, b) => caExp (b, caExp (a, acc))
-      | EInfix (_, a, b) => caExp (b, caExp (a, acc))
-      | ETyped (a, _) => caExp (a, acc)
-      | EAndalso (a, b) => caExp (b, caExp (a, acc))
-      | EOrelse (a, b) => caExp (b, caExp (a, acc))
-      | EHandle (a, ms) => caArms (ms, caExp (a, acc))
-      | ERaise a => caExp (a, acc)
-      | EIf (a, b, c) => caExp (c, caExp (b, caExp (a, acc)))
-      | EWhile (a, b) => caExp (b, caExp (a, acc))
-      | ECase (a, ms) => caArms (ms, caExp (a, acc))
-      | EFn ms => caArms (ms, acc)
-      | ELet (decs, b) => caExp (b, caDecs (decs, acc))
+      | ETuple xs => caList env (xs, acc)
+      | EList xs => caList env (xs, acc)
+      | ERecord fs => caList env (List.map #2 fs, acc)
+      | ESeq xs => caList env (xs, acc)
+      | EApp (a, b) => caExp env (b, caExp env (a, acc))
+      | EInfix (_, a, b) => caExp env (b, caExp env (a, acc))
+      | ETyped (a, _) => caExp env (a, acc)
+      | EAndalso (a, b) => caExp env (b, caExp env (a, acc))
+      | EOrelse (a, b) => caExp env (b, caExp env (a, acc))
+      | EHandle (a, ms) => caArms env (ms, caExp env (a, acc))
+      | ERaise a => caExp env (a, acc)
+      | EIf (a, b, c) => caExp env (c, caExp env (b, caExp env (a, acc)))
+      | EWhile (a, b) => caExp env (b, caExp env (a, acc))
+      | ECase (a, ms) => caArms env (ms, caExp env (a, acc))
+      | EFn ms => caArms env (ms, acc)
+      | ELet (decs, b) =>
+          let val (env', acc) = caDecs env (decs, acc) in caExp env' (b, acc) end
     end
-  and caList (xs, acc) = List.foldl caExp acc xs
-  and caArms (ms, acc) = List.foldl (fn ((_, e), a) => caExp (e, a)) acc ms
-  and caDec (d, (ds, es)) =
+  and caList env (xs, acc) = List.foldl (caExp env) acc xs
+  and caArms env (ms, acc) = List.foldl (fn ((_, e), a) => caExp env (e, a)) acc ms
+  (* declarations also return the scope that follows them *)
+  and caDec env (d, (ds, es)) =
     let
       val ds = d :: ds
       val acc = (ds, es)
     in
       case decNode d of
         DVal (_, binds, _) =>
-          List.foldl (fn ((_, e), a) => caExp (e, a)) acc binds
+          (env, List.foldl (fn ((_, e), a) => caExp env (e, a)) acc binds)
       | DFun (_, funs) =>
-          List.foldl
-            (fn ((_, cls), a) =>
-               List.foldl (fn ({body, ...}, a2) => caExp (body, a2)) a cls)
-            acc funs
-      | DLocal (d1, d2) => caDecs (d2, caDecs (d1, acc))
+          (env,
+           List.foldl
+             (fn ((_, cls), a) =>
+                List.foldl (fn ({body, ...}, a2) => caExp env (body, a2)) a cls)
+             acc funs)
+      | DDatatype (dbs, _) =>
+          (List.foldl (fn (db, e) => (#name db, List.map #1 (#cons db)) :: e)
+                      env dbs, acc)
+      | DLocal (d1, d2) =>
+          let
+            val (env1, acc) = caDecs env (d1, acc)
+            val (env2, acc) = caDecs env1 (d2, acc)
+            (* only what d2 added is visible after the `end` *)
+            val added = List.take (env2, List.length env2 - List.length env1)
+          in (added @ env, acc) end
       | DStructure binds =>
-          List.foldl (fn ((_, se), a) => caStr (se, a)) acc binds
+          (env, List.foldl (fn ((_, se), a) => caStr env (se, a)) acc binds)
       | DFunctor binds =>
-          List.foldl (fn (fb, a) => caStr (#body fb, a)) acc binds
-      | _ => acc
+          (env, List.foldl (fn (fb, a) => caStr env (#body fb, a)) acc binds)
+      | _ => (env, acc)
     end
-  and caDecs (decs, acc) = List.foldl caDec acc decs
-  and caStr (se, acc) =
+  and caDecs env (decs, acc) =
+    List.foldl (fn (d, (env, acc)) => caDec env (d, acc)) (env, acc) decs
+  and caStr env (se, acc) =
     case se of
-      StrStruct decs => caDecs (decs, acc)
-    | StrLet (decs, se') => caStr (se', caDecs (decs, acc))
-    | StrConstraint (se', _, _) => caStr (se', acc)
+      StrStruct decs => #2 (caDecs env (decs, acc))
+    | StrLet (decs, se') =>
+        let val (env', acc) = caDecs env (decs, acc) in caStr env' (se', acc) end
+    | StrConstraint (se', _, _) => caStr env (se', acc)
     | _ => acc
 
-  fun collectAll prog = caDecs (prog, ([], []))
+  fun collectAll prog = #2 (caDecs [] (prog, ([], [])))
 
-  (* datatype/constructor information, gathered from the whole file *)
+  (* constructor names, gathered from the whole file *)
   fun datatypeInfo allDecs =
     let
-      fun ofDec (d, (dts, cons, excs)) =
+      fun ofDec (d, cons) =
         case decNode d of
           DDatatype (dbs, _) =>
-            List.foldl
-              (fn (db, (dts, cons, excs)) =>
-                 let val cs = List.map #1 (#cons db)
-                 in (( #name db, cs) :: dts,
-                     List.map (fn c => (c, #name db)) cs @ cons, excs)
-                 end)
-              (dts, cons, excs) dbs
-        | DException ebs => (dts, cons, List.map #1 ebs @ excs)
-        | _ => (dts, cons, excs)
-      val (dts, owners, excs) = List.foldl ofDec ([], [], []) allDecs
-      val conNames = List.map #1 owners
-      val conSet = dedup (builtinCons @ conNames @ excs)
-    in { datatypes = dts, owner = owners, conSet = conSet } end
+            List.concat (List.map (fn db => List.map #1 (#cons db)) dbs) @ cons
+        | DException ebs => List.map #1 ebs @ cons
+        | _ => cons
+    in { conSet = dedup (builtinCons @ List.foldl ofDec [] allDecs) } end
 
   (* ----------------------------------------------------------------- *)
   (* binding-variable extraction from patterns                         *)
@@ -286,7 +284,7 @@ struct
   fun unusedBindings prog =
     let
       val (allDecs, _) = collectAll prog
-      val { conSet, ... } = datatypeInfo allDecs
+      val { conSet } = datatypeInfo allDecs
       val out = ref ([] : diagnostic list)
       fun emit (sp, sev, msg) =
         out := { span = sp, severity = sev, rule = "unused",
@@ -406,7 +404,7 @@ struct
   fun shadowing prog =
     let
       val (allDecs, _) = collectAll prog
-      val { conSet, ... } = datatypeInfo allDecs
+      val { conSet } = datatypeInfo allDecs
       val out = ref ([] : diagnostic list)
       fun emit (sp, v) =
         out := { span = sp, severity = Warning, rule = "shadow",
@@ -514,7 +512,7 @@ struct
   fun deadOpen prog =
     let
       val (allDecs, _) = collectAll prog
-      val { conSet, ... } = datatypeInfo allDecs
+      val { conSet } = datatypeInfo allDecs
       val out = ref ([] : diagnostic list)
       fun emit (sp, m) =
         out := { span = sp, severity = Hint, rule = "dead-open",
@@ -522,181 +520,241 @@ struct
                            ^ "` (no qualified or free reference to it)",
                  fix = NONE } :: !out
 
-      (* free-variable analysis of a region (decls + optional body) given a
-         starting environment of in-scope names. Returns the set of qualifier
-         heads used qualified, and the set of free bare identifiers. *)
-      fun regionFree (env0, decs, bodyOpt) =
-        let
-          val qualsR = ref ([] : string list)
-          val freeR = ref ([] : string list)
-          fun useId env id =
-            if isQualified id then qualsR := qualHead id :: !qualsR
-            else if elem (id, env) orelse elem (id, pervasive)
-                    orelse elem (id, conSet) then ()
-            else freeR := id :: !freeR
-          fun fePat env p =
-            case patNode p of
-              PWild => env
-            | PVar v =>
-                if elem (v, conSet) orelse elem (v, pervasive) then env
-                else if startsUpperAlpha v then (useId env v; env)
-                else v :: env
-            | PLit _ => env
-            | PTuple ps => List.foldl (fn (p, e) => fePat e p) env ps
-            | PList ps => List.foldl (fn (p, e) => fePat e p) env ps
-            | PRecord (fs, _) =>
-                List.foldl (fn ((_, p), e) => fePat e p) env fs
-            | PCon (c, p) => (useId env c; fePat env p)
-            | PInfix (c, a, b) => (useId env c; fePat (fePat env a) b)
-            | PTyped (p, _) => fePat env p
-            | PAs (v, p) =>
-                let val e = fePat env p
-                in if elem (v, conSet) orelse startsUpperAlpha v then e
-                   else v :: e end
-          fun feExp env e =
-            case expNode e of
-              ELit _ => ()
-            | EVar id => useId env id
-            | ESelector _ => ()
-            | ETuple xs => List.app (feExp env) xs
-            | EList xs => List.app (feExp env) xs
-            | ERecord fs => List.app (fn (_, e) => feExp env e) fs
-            | ESeq xs => List.app (feExp env) xs
-            | EApp (a, b) => (feExp env a; feExp env b)
-            | EInfix (id, a, b) => (useId env id; feExp env a; feExp env b)
-            | ETyped (a, _) => feExp env a
-            | EAndalso (a, b) => (feExp env a; feExp env b)
-            | EOrelse (a, b) => (feExp env a; feExp env b)
-            | EHandle (a, ms) => (feExp env a; List.app (feArm env) ms)
-            | ERaise a => feExp env a
-            | EIf (a, b, c) => (feExp env a; feExp env b; feExp env c)
-            | EWhile (a, b) => (feExp env a; feExp env b)
-            | ECase (a, ms) => (feExp env a; List.app (feArm env) ms)
-            | EFn ms => List.app (feArm env) ms
-            | ELet (ds, b) => let val env' = feDecs env ds in feExp env' b end
-          and feArm env (p, e) = let val env' = fePat env p in feExp env' e end
-          and feDec env d =
-            case decNode d of
-              DVal (_, binds, _) =>
-                (List.app (fn (_, e) => feExp env e) binds;
-                 List.foldl (fn ((p, _), e) => fePat e p) env binds)
-            | DFun (_, funs) =>
-                let
-                  val names =
-                    List.mapPartial
-                      (fn (nm, _) =>
-                         if elem (nm, conSet) orelse startsUpperAlpha nm
-                         then NONE else SOME nm)
-                      funs
-                  val env1 = names @ env
-                in
-                  List.app
-                    (fn (_, cls) =>
-                       List.app
-                         (fn {pats, body, ...} =>
-                            let
-                              val envB =
-                                List.foldl (fn (p, e) => fePat e p) env1 pats
-                            in feExp envB body end)
-                         cls)
-                    funs;
-                  env1
-                end
-            | DLocal (d1, d2) => let val e1 = feDecs env d1 in feDecs e1 d2 end
-            | DStructure binds =>
-                (List.app (fn (_, se) => feStr env se) binds; env)
-            | DFunctor binds =>
-                (List.app (fn fb => feStr env (#body fb)) binds; env)
-            | _ => env
-          and feDecs env ds = List.foldl (fn (d, e) => feDec e d) env ds
-          and feStr env se =
-            case se of
-              StrStruct ds => ignore (feDecs env ds)
-            | StrLet (ds, se') => let val e = feDecs env ds in feStr e se' end
-            | StrConstraint (se', _, _) => feStr env se'
-            | _ => ()
-          val envAfter = feDecs env0 decs
-          val () = case bodyOpt of SOME b => feExp envAfter b | NONE => ()
-        in (dedup (!qualsR), dedup (!freeR)) end
+      (* What the code after an `open` uses that the `open` could have supplied.
+         A name counts unless it is bound between the `open` and its use: an
+         `open` rebinds earlier declarations and the basis alike. `heads`
+         collects structure names (qualifiers included), `free` is set by any
+         other name, or when the opened names become visible outside. *)
+      val heads = ref ([] : string list)
+      val free = ref false
 
-      (* walk the program to find every `open`, tracking the in-scope env and
-         the remainder of its enclosing scope. *)
-      fun boundList env decs =
-        List.concat (List.map (fn d => List.map #1 (bound1 conSet d)) decs)
-        @ env
-      fun walkDecs env decs bodyOpt =
-        let
-          fun loop (pre, post) =
-            case post of
-              [] => ()
-            | d :: rest =>
-                ((case decNode d of
-                    DOpen ms =>
-                      let
-                        val envAt = boundList env (List.rev pre)
-                        fun chk m =
-                          let val (quals, free) = regionFree (envAt, rest, bodyOpt)
-                          in if not (elem (m, quals)) andalso null free
-                             then emit (decSpan d, m) else () end
-                      in List.app chk ms end
-                  | _ => ());
-                 walkDec env d;
-                 loop (d :: pre, rest))
-        in loop ([], decs) end
-      and walkDec env d =
+      (* names bound since the `open`: values, types, structures *)
+      type env = { v : string list, t : string list, s : string list }
+      val emptyEnv : env = { v = [], t = [], s = [] }
+      fun addV (vs, { v, t, s } : env) : env = { v = vs @ v, t = t, s = s }
+      fun addT (ts, { v, t, s } : env) : env = { v = v, t = ts @ t, s = s }
+      fun addS (ss, { v, t, s } : env) : env = { v = v, t = t, s = ss @ s }
+
+      fun useStr (env : env) id =
+        let val h = qualHead id
+        in if elem (h, #s env) then () else heads := h :: !heads end
+      fun useId (env : env) id =
+        if isQualified id then useStr env id
+        else if elem (id, #v env) orelse elem (id, fixedIds) then ()
+        else free := true
+      fun useTy (env : env) ty =
+        List.app
+          (fn id => if isQualified id then useStr env id
+                    else if elem (id, #t env) then () else free := true)
+          (refsTy (ty, []))
+      fun useTyOpt env tyOpt =
+        case tyOpt of SOME t => useTy env t | NONE => ()
+
+      fun fePat env p =
+        case patNode p of
+          PWild => env
+        | PVar v =>
+            if elem (v, conSet) orelse startsUpperAlpha v orelse isQualified v
+            then (useId env v; env)
+            else addV ([v], env)
+        | PLit _ => env
+        | PTuple ps => List.foldl (fn (p, e) => fePat e p) env ps
+        | PList ps => List.foldl (fn (p, e) => fePat e p) env ps
+        | PRecord (fs, _) =>
+            List.foldl (fn ((_, p), e) => fePat e p) env fs
+        | PCon (c, p) => (useId env c; fePat env p)
+        | PInfix (c, a, b) => (useId env c; fePat (fePat env a) b)
+        | PTyped (p, t) => (useTy env t; fePat env p)
+        | PAs (v, p) => addV ([v], fePat env p)
+
+      fun feDatbinds env dbs =
+        List.app
+          (fn (db : datbind) => List.app (fn (_, t) => useTyOpt env t) (#cons db))
+          dbs
+
+      fun feSig env se =
+        case se of
+          SigSig sps => ignore (List.foldl (fn (sp, e) => feSpec e sp) env sps)
+        | SigId _ => ()
+        | SigWhere (se', ts) =>
+            (feSig env se'; List.app (fn (_, _, t) => useTy env t) ts)
+      and feSpec env sp =
+        case specNode sp of
+          SpecVal vs => (List.app (fn (_, t) => useTy env t) vs; env)
+        | SpecType ts => addT (List.map #2 ts, env)
+        | SpecEqtype ts => addT (List.map #2 ts, env)
+        | SpecTypeDef ts =>
+            (List.app (fn (_, _, t) => useTy env t) ts;
+             addT (List.map #2 ts, env))
+        | SpecDatatype dbs =>
+            let val env' = addT (List.map #name dbs, env)
+            in feDatbinds env' dbs; env' end
+        | SpecException ebs => (List.app (fn (_, t) => useTyOpt env t) ebs; env)
+        | SpecStructure ss =>
+            (List.app (fn (_, se) => feSig env se) ss; addS (List.map #1 ss, env))
+        | SpecInclude se => (feSig env se; env)
+
+      fun feExp env e =
+        case expNode e of
+          ELit _ => ()
+        | EVar id => useId env id
+        | ESelector _ => ()
+        | ETuple xs => List.app (feExp env) xs
+        | EList xs => List.app (feExp env) xs
+        | ERecord fs => List.app (fn (_, e) => feExp env e) fs
+        | ESeq xs => List.app (feExp env) xs
+        | EApp (a, b) => (feExp env a; feExp env b)
+        | EInfix (id, a, b) => (useId env id; feExp env a; feExp env b)
+        | ETyped (a, t) => (useTy env t; feExp env a)
+        | EAndalso (a, b) => (feExp env a; feExp env b)
+        | EOrelse (a, b) => (feExp env a; feExp env b)
+        | EHandle (a, ms) => (feExp env a; List.app (feArm env) ms)
+        | ERaise a => feExp env a
+        | EIf (a, b, c) => (feExp env a; feExp env b; feExp env c)
+        | EWhile (a, b) => (feExp env a; feExp env b)
+        | ECase (a, ms) => (feExp env a; List.app (feArm env) ms)
+        | EFn ms => List.app (feArm env) ms
+        | ELet (ds, b) => feExp (feDecs env ds) b
+      and feArm env (p, e) = feExp (fePat env p) e
+      and feDec env d =
         case decNode d of
-          DVal (_, binds, _) => List.app (fn (_, e) => walkExp env e) binds
+          DVal (_, binds, _) =>
+            (List.app (fn (_, e) => feExp env e) binds;
+             List.foldl (fn ((p, _), e) => fePat e p) env binds)
         | DFun (_, funs) =>
-            List.app
-              (fn (_, cls) =>
-                 List.app
-                   (fn {pats, body, ...} =>
-                      let
-                        val env' =
-                          List.concat
-                            (List.map (fn p => List.map #1 (patVars conSet p [])) pats)
-                          @ env
-                      in walkExp env' body end)
-                   cls)
-              funs
+            let
+              val env1 = addV (List.map #1 funs, env)
+            in
+              List.app
+                (fn (_, cls) =>
+                   List.app
+                     (fn {pats, ret, body} =>
+                        (useTyOpt env1 ret;
+                         feExp (List.foldl (fn (p, e) => fePat e p) env1 pats) body))
+                     cls)
+                funs;
+              env1
+            end
+        | DType binds =>
+            (List.app (fn (_, _, t) => useTy env t) binds;
+             addT (List.map #2 binds, env))
+        | DDatatype (dbs, withs) =>
+            let
+              val env1 = addT (List.map #name dbs @ List.map #2 withs, env)
+            in
+              feDatbinds env1 dbs;
+              List.app (fn (_, _, t) => useTy env1 t) withs;
+              addV (List.concat (List.map (fn db => List.map #1 (#cons db)) dbs),
+                    env1)
+            end
+        | DException ebs =>
+            (List.app (fn (_, t) => useTyOpt env t) ebs;
+             addV (List.map #1 ebs, env))
+        | DOpen ms => (List.app (useStr env) ms; env)
         | DLocal (d1, d2) =>
-            (walkDecs env d1 NONE;
-             walkDecs (boundList env d1) d2 NONE)
-        | DStructure binds => List.app (fn (_, se) => walkStr env se) binds
-        | DFunctor binds => List.app (fn fb => walkStr env (#body fb)) binds
+            let
+              val env1 = feDecs env d1
+              val env2 = feDecs env1 d2
+              (* only what d2 added is visible after the `end` *)
+              fun added f =
+                List.take (f env2, List.length (f env2) - List.length (f env1))
+            in addV (added #v, addT (added #t, addS (added #s, env))) end
+        | DInfix _ => env
+        | DInfixr _ => env
+        | DNonfix _ => env
+        | DStructure binds =>
+            (List.app (fn (_, se) => feStr env se) binds;
+             addS (List.map #1 binds, env))
+        | DSignature binds => (List.app (fn (_, se) => feSig env se) binds; env)
+        | DFunctor binds =>
+            (List.app
+               (fn {arg, argSig, ascription, body, ...} =>
+                  let val env1 = addS ([arg], env)
+                  in
+                    feSig env argSig;
+                    case ascription of
+                      SOME (_, se) => feSig env1 se
+                    | NONE => ();
+                    feStr env1 body
+                  end)
+               binds;
+             env)
+      and feDecs env ds = List.foldl (fn (d, e) => feDec e d) env ds
+      and feStr env se =
+        case se of
+          StrStruct ds => ignore (feDecs env ds)
+        | StrId id => useStr env id
+        | StrApp (_, se') => feStr env se'
+        | StrLet (ds, se') => feStr (feDecs env ds) se'
+        | StrConstraint (se', sg, _) => (feStr env se'; feSig env sg)
+
+      (* `rest` follows the open in its own declaration list; `cont` analyzes
+         whatever else the opened names are visible in after that list. A name
+         listed in the same `open` is a structure that exists outside it. *)
+      fun checkOpen (sp, ms, rest, cont) =
+        ( heads := []; free := false
+        ; cont (feDecs emptyEnv rest)
+        ; List.app
+            (fn m =>
+               if !free
+                  orelse List.exists (fn h => h = qualHead m orelse not (elem (h, ms)))
+                                     (!heads)
+               then () else emit (sp, m))
+            ms )
+
+      (* walk the program to find every `open` *)
+      fun walkDecs decs cont =
+        case decs of
+          [] => ()
+        | d :: rest =>
+            ( (case decNode d of
+                 DOpen ms => checkOpen (decSpan d, ms, rest, cont)
+               | _ => ())
+            ; walkDec d (fn env => cont (feDecs env rest))
+            ; walkDecs rest cont )
+      and walkDec d cont =
+        case decNode d of
+          DVal (_, binds, _) => List.app (fn (_, e) => walkExp e) binds
+        | DFun (_, funs) =>
+            List.app (fn (_, cls) => List.app (fn {body, ...} => walkExp body) cls)
+                     funs
+        | DLocal (d1, d2) =>
+            ( walkDecs d1 (fn env => ignore (feDecs env d2))
+            ; walkDecs d2 cont )
+        | DStructure binds => List.app (fn (_, se) => walkStr se) binds
+        | DFunctor binds => List.app (fn fb => walkStr (#body fb)) binds
         | _ => ()
-      and walkExp env e =
+      and walkExp e =
         case expNode e of
           ELit _ => ()
         | EVar _ => ()
         | ESelector _ => ()
-        | ETuple xs => List.app (walkExp env) xs
-        | EList xs => List.app (walkExp env) xs
-        | ERecord fs => List.app (fn (_, e) => walkExp env e) fs
-        | ESeq xs => List.app (walkExp env) xs
-        | EApp (a, b) => (walkExp env a; walkExp env b)
-        | EInfix (_, a, b) => (walkExp env a; walkExp env b)
-        | ETyped (a, _) => walkExp env a
-        | EAndalso (a, b) => (walkExp env a; walkExp env b)
-        | EOrelse (a, b) => (walkExp env a; walkExp env b)
-        | EHandle (a, ms) => (walkExp env a; List.app (walkArm env) ms)
-        | ERaise a => walkExp env a
-        | EIf (a, b, c) => (walkExp env a; walkExp env b; walkExp env c)
-        | EWhile (a, b) => (walkExp env a; walkExp env b)
-        | ECase (a, ms) => (walkExp env a; List.app (walkArm env) ms)
-        | EFn ms => List.app (walkArm env) ms
-        | ELet (ds, body) => walkDecs env ds (SOME body)
-      and walkArm env (p, e) =
-        let val env' = List.map #1 (patVars conSet p []) @ env
-        in walkExp env' e end
-      and walkStr env se =
+        | ETuple xs => List.app walkExp xs
+        | EList xs => List.app walkExp xs
+        | ERecord fs => List.app (fn (_, e) => walkExp e) fs
+        | ESeq xs => List.app walkExp xs
+        | EApp (a, b) => (walkExp a; walkExp b)
+        | EInfix (_, a, b) => (walkExp a; walkExp b)
+        | ETyped (a, _) => walkExp a
+        | EAndalso (a, b) => (walkExp a; walkExp b)
+        | EOrelse (a, b) => (walkExp a; walkExp b)
+        | EHandle (a, ms) => (walkExp a; List.app walkArm ms)
+        | ERaise a => walkExp a
+        | EIf (a, b, c) => (walkExp a; walkExp b; walkExp c)
+        | EWhile (a, b) => (walkExp a; walkExp b)
+        | ECase (a, ms) => (walkExp a; List.app walkArm ms)
+        | EFn ms => List.app walkArm ms
+        | ELet (ds, body) => walkDecs ds (fn env => feExp env body)
+      and walkArm (_, e) = walkExp e
+      and walkStr se =
         case se of
-          StrStruct ds => walkDecs env ds NONE
-        | StrLet (ds, se') => (walkDecs env ds NONE; walkStr (boundList env ds) se')
-        | StrConstraint (se', _, _) => walkStr env se'
+          (* an open here re-exports its names as components of the structure *)
+          StrStruct ds => walkDecs ds (fn _ => free := true)
+        | StrLet (ds, se') => (walkDecs ds (fn env => feStr env se'); walkStr se')
+        | StrConstraint (se', _, _) => walkStr se'
         | _ => ()
     in
-      walkDecs [] prog NONE;
+      walkDecs prog (fn _ => ());
       List.rev (!out)
     end
 
@@ -706,34 +764,26 @@ struct
 
   fun nonExhaustive prog =
     let
-      val (allDecs, allExps) = collectAll prog
-      val info = datatypeInfo allDecs
-      val owner = #owner info
-      val datatypes = #datatypes info
+      val (_, allExps) = collectAll prog
       val out = ref ([] : diagnostic list)
-      fun ownerOf c =
-        case List.find (fn (k, _) => k = c) owner of
-          SOME (_, t) => SOME t | NONE => NONE
-      fun consOf t =
-        case List.find (fn (k, _) => k = t) datatypes of
-          SOME (_, cs) => cs | NONE => []
-
       (* CATCHALL = arm definitely matches anything; OTHER = pattern we don't
          analyze; CON c = a constructor head *)
       datatype head = CATCHALL | OTHER | CON of string
-      fun headOf p =
+      fun headOf ownerOf p =
         case patNode p of
           PWild => CATCHALL
         | PVar v => (case ownerOf v of SOME _ => CON v | NONE => CATCHALL)
         | PCon (c, _) => CON c
         | PInfix (c, _, _) => CON c
-        | PAs (_, p) => headOf p
-        | PTyped (p, _) => headOf p
+        | PAs (_, p) => headOf ownerOf p
+        | PTyped (p, _) => headOf ownerOf p
         | _ => OTHER
 
-      fun analyze (arms, sp) =
+      (* datatypes: those in scope at the match, innermost first *)
+      fun analyze (arms, sp, datatypes) =
         let
-          val heads = List.map (fn (p, _) => headOf p) arms
+          fun ownerOf c = List.find (fn (_, cs) => elem (c, cs)) datatypes
+          val heads = List.map (fn (p, _) => headOf ownerOf p) arms
         in
           if List.exists (fn CATCHALL => true | _ => false) heads then ()
           else if List.exists (fn OTHER => true | _ => false) heads then ()
@@ -746,10 +796,9 @@ struct
               | c0 :: _ =>
                   (case ownerOf c0 of
                      NONE => ()
-                   | SOME t =>
-                       if List.all (fn c => ownerOf c = SOME t) cons then
+                   | SOME (t, full) =>
+                       if List.all (fn c => ownerOf c = SOME (t, full)) cons then
                          let
-                           val full = consOf t
                            val covered = dedup cons
                            val missing =
                              List.filter (fn c => not (elem (c, covered))) full
@@ -771,10 +820,10 @@ struct
         end
     in
       List.app
-        (fn e =>
+        (fn (e, datatypes) =>
            case expNode e of
-             ECase (_, arms) => analyze (arms, expSpan e)
-           | EFn arms => analyze (arms, expSpan e)
+             ECase (_, arms) => analyze (arms, expSpan e, datatypes)
+           | EFn arms => analyze (arms, expSpan e, datatypes)
            | _ => ())
         allExps;
       List.rev (!out)
@@ -787,7 +836,7 @@ struct
   fun naming prog =
     let
       val (allDecs, _) = collectAll prog
-      val { conSet, ... } = datatypeInfo allDecs
+      val { conSet } = datatypeInfo allDecs
       val out = ref ([] : diagnostic list)
       fun emit (sp, msg) =
         out := { span = sp, severity = Hint, rule = "naming",
@@ -846,11 +895,24 @@ struct
   (* rule: redundant parentheses (token-level)                         *)
   (* ----------------------------------------------------------------- *)
 
+  (* Run the frontend with every failure turned into `Parse`. Besides its own
+     exceptions, the lexer lets `Chr` escape for a code such as "\999". *)
+  fun frontend f src =
+    f src
+    handle Parser.Parse m => raise Parse m
+         | Lexer.Lex m => raise Parse m
+         | Chr => raise Parse "character escape out of range"
+         | Overflow => raise Parse "number out of range"
+         | Subscript => raise Parse "malformed input"
+         | Size => raise Parse "malformed input"
+
+  (* characters that would join an adjacent token *)
+  fun isJoining c =
+    Char.isAlphaNum c orelse Char.contains "_'!%&$#+-/:<=>?@\\~`^|*" c
+
   fun redundantParens src =
     let
-      val toks =
-        Vector.fromList (Lexer.tokenize src)
-        handle Lexer.Lex m => raise Parse m
+      val toks = Vector.fromList (frontend Lexer.tokenize src)
       val n = Vector.length toks
       fun tk i = #1 (Vector.sub (toks, i))
       fun sp i = #2 (Vector.sub (toks, i))
@@ -861,6 +923,84 @@ struct
           Token.ID _ => true | Token.INT _ => true | Token.WORD _ => true
         | Token.REAL _ => true | Token.CHAR _ => true | Token.STRING _ => true
         | Token.TYVAR _ => true | _ => false
+
+      (* source offset of a position, and the source text of token i *)
+      val lineStarts =
+        let
+          fun go (i, acc) =
+            if i >= String.size src then List.rev acc
+            else go (i + 1, if String.sub (src, i) = #"\n" then i + 1 :: acc else acc)
+        in Vector.fromList (go (0, [0])) end
+      fun offset ({ line, col } : pos) = Vector.sub (lineStarts, line) + col
+      fun textOf i =
+        let val lo = offset (#lo (sp i))
+        in String.substring (src, lo, offset (#hi (sp i)) - lo) end
+      (* a string gap may hold line breaks; keep the message on one line *)
+      fun oneLine s = String.map (fn c => if Char.isSpace c then #" " else c) s
+      (* the replacement for `(` atom `)`, spaced from what surrounds it *)
+      fun unwrapped i =
+        let
+          val lo = offset (#lo (sp (i - 1)))
+          val hi = offset (#hi (sp (i + 1)))
+          val before' = lo > 0 andalso isJoining (String.sub (src, lo - 1))
+          val after' = hi < String.size src andalso isJoining (String.sub (src, hi))
+        in (if before' then " " else "") ^ textOf i ^ (if after' then " " else "") end
+
+      (* functorArg[i]: the `(` at i opens a functor argument, where it is
+         required syntax. Found by tracking, per nesting level, whether we are
+         in the header (before `=`) of a structure or functor binding, in the
+         structure expression after it, or elsewhere. *)
+      datatype mode = HEADER | STREXP | ELSEWHERE
+      val functorArg = Array.array (n, false)
+      fun markArgs (i, mode, stack) =
+        if i >= n then ()
+        else
+          let
+            fun prevIs f = i > 0 andalso f (tk (i - 1))
+            fun next m = markArgs (i + 1, m, stack)
+            fun push (saved, m) = markArgs (i + 1, m, saved :: stack)
+            fun pop () =
+              case stack of
+                m :: rest => markArgs (i + 1, m, rest)
+              | [] => markArgs (i + 1, ELSEWHERE, [])
+          in
+            case tk i of
+              Token.LPAREN =>
+                ( if mode = STREXP
+                     andalso prevIs (fn Token.ID _ => true | _ => false)
+                  then Array.update (functorArg, i, true) else ()
+                ; push (mode, mode) )
+            | Token.LBRACK => push (mode, ELSEWHERE)
+            | Token.LBRACE => push (mode, ELSEWHERE)
+            | Token.STRUCT => push (mode, ELSEWHERE)
+            | Token.SIG => push (mode, ELSEWHERE)
+            | Token.LET => push (mode, ELSEWHERE)
+            | Token.LOCAL => push (ELSEWHERE, ELSEWHERE)
+            | Token.IN =>
+                next (case stack of STREXP :: _ => STREXP | _ => ELSEWHERE)
+            | Token.RPAREN => pop ()
+            | Token.RBRACK => pop ()
+            | Token.RBRACE => pop ()
+            | Token.END => pop ()
+            | Token.STRUCTURE => next HEADER
+            | Token.FUNCTOR => next HEADER
+            | Token.EQUALS => next (if mode = HEADER then STREXP else mode)
+            | Token.AND => next (if mode = STREXP then HEADER else mode)
+            | Token.TYPE =>  (* `where type` belongs to the binding *)
+                next (if prevIs (fn t => t = Token.WHERE) then mode else ELSEWHERE)
+            | Token.VAL => next ELSEWHERE
+            | Token.FUN => next ELSEWHERE
+            | Token.DATATYPE => next ELSEWHERE
+            | Token.EXCEPTION => next ELSEWHERE
+            | Token.OPEN => next ELSEWHERE
+            | Token.SIGNATURE => next ELSEWHERE
+            | Token.INFIX => next ELSEWHERE
+            | Token.INFIXR => next ELSEWHERE
+            | Token.NONFIX => next ELSEWHERE
+            | Token.SEMICOLON => next ELSEWHERE
+            | _ => next mode
+          end
+      val () = markArgs (0, ELSEWHERE, [])
 
       (* matching of parentheses: match[i] = index of partner, or ~1 *)
       val match = Array.array (n, ~1)
@@ -893,10 +1033,12 @@ struct
           in
             if isLP i andalso i + 2 < n andalso isAtom (i + 1)
                andalso isRP (i + 2) andalso m = i + 2 then
-              emit (i, i + 2,
-                    "redundant parentheses around `"
-                    ^ Token.toString (tk (i + 1)) ^ "`",
-                    SOME (Token.toString (tk (i + 1))))
+              (if Array.sub (functorArg, i) then ()
+               else
+                 emit (i, i + 2,
+                       "redundant parentheses around `"
+                       ^ oneLine (textOf (i + 1)) ^ "`",
+                       SOME (unwrapped (i + 1))))
             else if isLP i andalso m >= 0 andalso i + 1 < m
                     andalso isLP (i + 1) andalso Array.sub (match, i + 1) = m - 1
             then
@@ -954,9 +1096,7 @@ struct
     in msort xs end
 
   fun parseSrc src =
-    Parser.parseString src
-    handle Parser.Parse m => raise Parse m
-         | Lexer.Lex m => raise Parse m
+    frontend Parser.parseString src
 
   fun lint src =
     let val prog = parseSrc src
