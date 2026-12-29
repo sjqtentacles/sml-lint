@@ -1,8 +1,8 @@
 (* ppast.sml - see ppast.sig.
 
    Spans are IGNORED here: every wrapped node (exp/pat/dec/spec) is inspected
-   via its node projection, so the rendered text is identical to the
-   position-free v1 output and the parse->pp round trip stays idempotent. *)
+   via its node projection, so the rendered text depends only on the tree and
+   the parse->pp round trip stays idempotent. *)
 
 structure PpAst :> PPAST =
 struct
@@ -30,11 +30,40 @@ struct
   fun isSymStart s =
     s <> "" andalso Char.contains "!%&$#+-/:<=>?@\\~`^|*" (String.sub (s, 0))
 
-  fun infixName s =
-    isSymStart s orelse List.exists (fn x => x = s) ["div", "mod", "o", "before"]
+  (* Alphanumeric identifiers that are infix at the point being printed. It is
+     maintained exactly as the parser maintains its fixity table: directives
+     update it, and `scoped` undoes them at the end of let / local / struct. *)
+  val defaultInfixes = ["div", "mod", "o", "before"]
+  val infixesRef = ref defaultInfixes
 
-  (* `op`-prefix an infix identifier used in value/binding position. *)
+  fun nonfix' ids =
+    infixesRef := List.filter (fn x => not (List.exists (fn y => y = x) ids))
+                              (!infixesRef)
+  fun infix' ids = (nonfix' ids; infixesRef := ids @ !infixesRef)
+
+  fun scoped f =
+    let
+      val saved = !infixesRef
+      val r = f ()
+    in infixesRef := saved; r end
+
+  (* repeat the directives still in force after a declaration list *)
+  fun redoFixity ds =
+    List.app (fn d => case decNode d of
+                          DInfix (_, ids) => infix' ids
+                        | DInfixr (_, ids) => infix' ids
+                        | DNonfix ids => nonfix' ids
+                        | DLocal (_, ds2) => redoFixity ds2
+                        | _ => ()) ds
+
+  fun infixName s =
+    isSymStart s orelse List.exists (fn x => x = s) (!infixesRef)
+
+  (* `op`-prefix an infix identifier used in value/binding position. Symbolic
+     names always get it: `op` is legal, and redundant, on a nonfix name. *)
   fun ppVar s = if infixName s then "op " ^ s else s
+
+  fun bare (s : string) = s
 
   fun tvseq [] = ""
     | tvseq [a] = a ^ " "
@@ -101,10 +130,13 @@ struct
                   (List.map (fn (l, p) => l ^ " = " ^ patP p) fs
                    @ (if flex then ["..."] else [])) ^ "}"
       | PCon (c, p) => ppVar c ^ " " ^ patAtomP p
-      | PInfix (oper, l, r) => "(" ^ patP l ^ " " ^ oper ^ " " ^ patP r ^ ")"
-      | PTyped (p, t) => "(" ^ patP p ^ " : " ^ tyP t ^ ")"
-      | PAs (id, p) => id ^ " as " ^ patAtomP p
+      | PInfix (oper, l, r) =>
+          "(" ^ patOpndP l ^ " " ^ oper ^ " " ^ patOpndP r ^ ")"
+      | PTyped (p, t) => "(" ^ patOpndP p ^ " : " ^ tyP t ^ ")"
+      | PAs (id, p) => ppVar id ^ " as " ^ patAtomP p
   and patAtomP pw = if isAtomPat (patNode pw) then patP pw else "(" ^ patP pw ^ ")"
+  (* `as` binds loosest, so it needs parentheses under an infix or `:` *)
+  and patOpndP pw = case patNode pw of PAs _ => "(" ^ patP pw ^ ")" | _ => patP pw
 
   and expP ind ew =
     case expNode ew of
@@ -119,10 +151,10 @@ struct
                   (List.map (fn (l, e) => l ^ " = " ^ expP ind e) fs) ^ "}"
       | ESeq es => "(" ^ String.concatWith "; " (List.map (expP ind) es) ^ ")"
       | EInfix (oper, l, r) =>
-          "(" ^ expP ind l ^ " " ^ oper ^ " " ^ expP ind r ^ ")"
-      | ETyped (e, t) => "(" ^ expP ind e ^ " : " ^ tyP t ^ ")"
-      | EAndalso (l, r) => "(" ^ expP ind l ^ " andalso " ^ expP ind r ^ ")"
-      | EOrelse (l, r) => "(" ^ expP ind l ^ " orelse " ^ expP ind r ^ ")"
+          "(" ^ protP ind l ^ " " ^ oper ^ " " ^ protP ind r ^ ")"
+      | ETyped (e, t) => "(" ^ protP ind e ^ " : " ^ tyP t ^ ")"
+      | EAndalso (l, r) => "(" ^ protP ind l ^ " andalso " ^ protP ind r ^ ")"
+      | EOrelse (l, r) => "(" ^ protP ind l ^ " orelse " ^ protP ind r ^ ")"
       | EApp _ => appP ind ew
       | ERaise e => "raise " ^ barP ind e
       | EIf (c, t, f) =>
@@ -131,9 +163,9 @@ struct
       | ECase (e, ms) => "case " ^ expP ind e ^ " of " ^ matchP ind ms
       | EFn ms => "fn " ^ matchP ind ms
       | EHandle (e, ms) => protP ind e ^ " handle " ^ matchP ind ms
-      | ELet (ds, body) =>
+      | ELet (ds, body) => scoped (fn () =>
           "let\n" ^ decsP (ind ^ "  ") ds ^ "\n" ^ ind ^ "in\n"
-          ^ ind ^ "  " ^ expP (ind ^ "  ") body ^ "\n" ^ ind ^ "end"
+          ^ ind ^ "  " ^ expP (ind ^ "  ") body ^ "\n" ^ ind ^ "end")
   and atomP ind ew = if isAtomExp (expNode ew) then expP ind ew
                      else "(" ^ expP ind ew ^ ")"
   and barP ind ew =
@@ -142,6 +174,7 @@ struct
       | EFn _ => "(" ^ expP ind ew ^ ")"
       | EHandle _ => "(" ^ expP ind ew ^ ")"
       | _ => expP ind ew
+  (* operand of an infix, `:`, andalso, orelse or handle *)
   and protP ind ew =
     case expNode ew of
         EIf _ => "(" ^ expP ind ew ^ ")"
@@ -173,50 +206,65 @@ struct
           ind ^ "type " ^ String.concatWith " and "
               (List.map (fn (tvs, nm, t) => tvseq tvs ^ nm ^ " = " ^ tyP t) binds)
       | DDatatype (dbs, withs) =>
-          ind ^ "datatype " ^ String.concatWith " and " (List.map datbindP dbs)
+          ind ^ "datatype " ^ String.concatWith " and " (List.map (datbindP ppVar) dbs)
           ^ (if null withs then ""
              else "\n" ^ ind ^ "withtype " ^ String.concatWith " and "
                     (List.map (fn (tvs, nm, t) => tvseq tvs ^ nm ^ " = " ^ tyP t)
                               withs))
       | DException ebs =>
-          ind ^ "exception " ^ String.concatWith " and " (List.map exbindP ebs)
+          ind ^ "exception " ^ String.concatWith " and " (List.map (exbindP ppVar) ebs)
       | DOpen ids => ind ^ "open " ^ String.concatWith " " ids
       | DLocal (d1, d2) =>
-          ind ^ "local\n" ^ decsP (ind ^ "  ") d1 ^ "\n" ^ ind ^ "in\n"
-          ^ decsP (ind ^ "  ") d2 ^ "\n" ^ ind ^ "end"
+          let
+            val text = scoped (fn () =>
+              ind ^ "local\n" ^ decsP (ind ^ "  ") d1 ^ "\n" ^ ind ^ "in\n"
+              ^ decsP (ind ^ "  ") d2 ^ "\n" ^ ind ^ "end")
+          in redoFixity d2; text end
       | DInfix (p, ids) =>
-          ind ^ "infix " ^ Int.toString p ^ " " ^ String.concatWith " " ids
+          (infix' ids;
+           ind ^ "infix " ^ Int.toString p ^ " " ^ String.concatWith " " ids)
       | DInfixr (p, ids) =>
-          ind ^ "infixr " ^ Int.toString p ^ " " ^ String.concatWith " " ids
-      | DNonfix ids => ind ^ "nonfix " ^ String.concatWith " " ids
+          (infix' ids;
+           ind ^ "infixr " ^ Int.toString p ^ " " ^ String.concatWith " " ids)
+      | DNonfix ids =>
+          (nonfix' ids; ind ^ "nonfix " ^ String.concatWith " " ids)
       | DStructure binds =>
-          String.concatWith "\n"
-            (List.map (fn (nm, se) =>
-                ind ^ "structure " ^ nm ^ " = " ^ strexpP ind se) binds)
+          ind ^ "structure "
+          ^ String.concatWith ("\n" ^ ind ^ "and ")
+              (List.map (fn (nm, se) => nm ^ " = " ^ strexpP ind se) binds)
       | DSignature binds =>
-          String.concatWith "\n"
-            (List.map (fn (nm, se) =>
-                ind ^ "signature " ^ nm ^ " = " ^ sigexpP ind se) binds)
-      | DFunctor binds => String.concatWith "\n" (List.map (fctbindP ind) binds)
+          ind ^ "signature "
+          ^ String.concatWith ("\n" ^ ind ^ "and ")
+              (List.map (fn (nm, se) => nm ^ " = " ^ sigexpP ind se) binds)
+      | DFunctor binds =>
+          ind ^ "functor "
+          ^ String.concatWith ("\n" ^ ind ^ "and ") (List.map (fctbindP ind) binds)
 
   and funP ind (name, clauses) =
-    String.concatWith " | "
-      (List.map (fn {pats, ret, body} =>
-          ppVar name ^ " " ^ String.concatWith " " (List.map patAtomP pats)
-          ^ (case ret of SOME t => " : " ^ tyP t | NONE => "")
-          ^ " = " ^ expP ind body) clauses)
+    let
+      fun clauseP bodyP {pats, ret, body} =
+        ppVar name ^ " " ^ String.concatWith " " (List.map patAtomP pats)
+        ^ (case ret of SOME t => " : " ^ tyP t | NONE => "")
+        ^ " = " ^ bodyP ind body
+      (* a body followed by `|` must not swallow the next clause *)
+      fun go [] = []
+        | go [c] = [clauseP expP c]
+        | go (c :: cs) = let val s = clauseP barP c in s :: go cs end
+    in String.concatWith " | " (go clauses) end
 
-  and datbindP {tyvars, name, cons} =
+  (* `vid` prints a bound constructor: `ppVar` in a declaration; the bare name
+     in a specification, where the grammar has no `op` *)
+  and datbindP vid {tyvars, name, cons} =
     tvseq tyvars ^ name ^ " = "
     ^ String.concatWith " | "
-        (List.map (fn (c, NONE) => ppVar c
-                    | (c, SOME t) => ppVar c ^ " of " ^ tyP t) cons)
+        (List.map (fn (c, NONE) => vid c
+                    | (c, SOME t) => vid c ^ " of " ^ tyP t) cons)
 
-  and exbindP (c, NONE) = ppVar c
-    | exbindP (c, SOME t) = ppVar c ^ " of " ^ tyP t
+  and exbindP vid (c, NONE) = vid c
+    | exbindP vid (c, SOME t) = vid c ^ " of " ^ tyP t
 
   and fctbindP ind {name, arg, argSig, ascription, body} =
-    ind ^ "functor " ^ name ^ " (" ^ arg ^ " : " ^ sigexpP ind argSig ^ ")"
+    name ^ " (" ^ arg ^ " : " ^ sigexpP ind argSig ^ ")"
     ^ (case ascription of
            SOME (opq, se) => (if opq then " :> " else " : ") ^ sigexpP ind se
          | NONE => "")
@@ -225,12 +273,13 @@ struct
   and strexpP ind se =
     case se of
         StrStruct [] => "struct end"
-      | StrStruct ds => "struct\n" ^ decsP (ind ^ "  ") ds ^ "\n" ^ ind ^ "end"
+      | StrStruct ds => scoped (fn () =>
+          "struct\n" ^ decsP (ind ^ "  ") ds ^ "\n" ^ ind ^ "end")
       | StrId s => s
       | StrApp (f, se) => f ^ " (" ^ strexpP ind se ^ ")"
-      | StrLet (ds, se) =>
+      | StrLet (ds, se) => scoped (fn () =>
           "let\n" ^ decsP (ind ^ "  ") ds ^ "\n" ^ ind ^ "in\n"
-          ^ ind ^ "  " ^ strexpP (ind ^ "  ") se ^ "\n" ^ ind ^ "end"
+          ^ ind ^ "  " ^ strexpP (ind ^ "  ") se ^ "\n" ^ ind ^ "end")
       | StrConstraint (se, sg, opq) =>
           strexpP ind se ^ (if opq then " :> " else " : ") ^ sigexpP ind sg
 
@@ -260,20 +309,23 @@ struct
           ind ^ "type " ^ String.concatWith " and "
             (List.map (fn (tvs, nm, t) => tvseq tvs ^ nm ^ " = " ^ tyP t) binds)
       | SpecDatatype dbs =>
-          ind ^ "datatype " ^ String.concatWith " and " (List.map datbindP dbs)
+          ind ^ "datatype " ^ String.concatWith " and " (List.map (datbindP bare) dbs)
       | SpecException ebs =>
-          ind ^ "exception " ^ String.concatWith " and " (List.map exbindP ebs)
+          ind ^ "exception " ^ String.concatWith " and " (List.map (exbindP bare) ebs)
       | SpecStructure binds =>
-          String.concatWith "\n"
-            (List.map (fn (nm, se) =>
-                ind ^ "structure " ^ nm ^ " : " ^ sigexpP ind se) binds)
+          ind ^ "structure "
+          ^ String.concatWith ("\n" ^ ind ^ "and ")
+              (List.map (fn (nm, se) => nm ^ " : " ^ sigexpP ind se) binds)
       | SpecInclude se => ind ^ "include " ^ sigexpP ind se
 
   (* ---- public entry points ---- *)
 
+  (* each call starts from the Basis fixities *)
+  fun fresh f x = (infixesRef := defaultInfixes; f x)
+
   fun ppTy t = tyP t
-  fun ppPat p = patP p
-  fun ppExp e = expP "" e
-  fun ppDec d = decP "" d
-  fun ppProgram ds = decsP "" ds
+  val ppPat = fresh patP
+  val ppExp = fresh (expP "")
+  val ppDec = fresh (decP "")
+  val ppProgram = fresh (decsP "")
 end

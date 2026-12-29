@@ -17,6 +17,14 @@ sig
   type ptoken = Token.token * Pos.span
 
   val tokenize    : string -> ptoken list
+
+  (* `tokenize` with the failure as a value: the message Lex would carry and
+     the source range at fault (the opening delimiter when a comment or string
+     is not terminated, else the malformed escape, literal or character). *)
+  type error = { message : string, span : Pos.span }
+  datatype result = Tokens of ptoken list | Error of error
+  val tokenizeResult : string -> result
+
   (* convenience: drop spans, recovering the old token-only view *)
   val tokensOnly  : string -> Token.token list
 end

@@ -4,6 +4,11 @@ structure Lexer :> LEXER =
 struct
   exception Lex of string
   type ptoken = Token.token * Pos.span
+  type error = { message : string, span : Pos.span }
+  datatype result = Tokens of ptoken list | Error of error
+
+  (* a failure with the source range [lo, hi) at fault *)
+  exception At of string * int * int
 
   fun isSym c = Char.contains "!%&$#+-/:<=>?@\\~`^|*" c
   fun isIdChar c = Char.isAlphaNum c orelse c = #"_" orelse c = #"'"
@@ -53,7 +58,7 @@ struct
       | "where" => SOME Token.WHERE
       | _ => NONE
 
-  fun tokenize s =
+  fun tokenizeResult s =
     let
       val n = String.size s
       fun has i = i < n
@@ -88,24 +93,41 @@ struct
 
       fun spanOf (a, b) = { lo = posOf a, hi = posOf b } : Pos.span
 
-      fun skipComment (i, depth) =
+      (* `start` is where the outermost comment opens *)
+      fun skipComment start (i, depth) =
         if depth = 0 then i
-        else if not (has i) then raise Lex "unterminated comment"
+        else if not (has i) then
+          raise At ("unterminated comment", start, start + 2)
         else if has (i + 1) andalso ch i = #"(" andalso ch (i + 1) = #"*"
-          then skipComment (i + 2, depth + 1)
+          then skipComment start (i + 2, depth + 1)
         else if has (i + 1) andalso ch i = #"*" andalso ch (i + 1) = #")"
-          then skipComment (i + 2, depth - 1)
-        else skipComment (i + 1, depth)
+          then skipComment start (i + 2, depth - 1)
+        else skipComment start (i + 1, depth)
 
-      fun skipGap j =
-        if has j andalso Char.isSpace (ch j) then skipGap (j + 1)
+      (* in the escape helpers, `b` is the index of the backslash *)
+      fun skipGap b j =
+        if has j andalso Char.isSpace (ch j) then skipGap b (j + 1)
         else if has j andalso ch j = #"\\" then j + 1
-        else raise Lex "malformed string gap"
+        else raise At ("malformed string gap", b, b + 1)
+
+      (* `k` digits at index j in the given radix -> character code. Literals
+         denote single bytes, so a code above 255 is rejected. *)
+      fun charCode (b, j, k, isDig, radix) =
+        let
+          val txt = if j + k <= n then String.substring (s, j, k) else ""
+          fun fail msg = raise At (msg, b, Int.min (readWhile (j, isDig), j + k))
+          val () = if txt <> "" andalso List.all isDig (String.explode txt)
+                   then () else fail "bad numeric escape"
+        in case StringCvt.scanString (Int.scan radix) txt of
+               SOME code => if code <= 255 then SOME (Char.chr code)
+                            else fail "character code above 255"
+             | NONE => fail "bad numeric escape"
+        end
 
       (* escape: index just past the backslash -> (char option, next index);
          NONE means an elided "\ ... \" whitespace gap. *)
       fun escape j =
-        if not (has j) then raise Lex "bad escape" else
+        if not (has j) then raise At ("bad escape", j - 1, j) else
         case ch j of
             #"n" => (SOME #"\n", j + 1)
           | #"t" => (SOME #"\t", j + 1)
@@ -117,22 +139,21 @@ struct
           | #"\\" => (SOME #"\\", j + 1)
           | #"\"" => (SOME #"\"", j + 1)
           | #"^" =>
-              if has (j + 1) then (SOME (Char.chr (Char.ord (ch (j + 1)) - 64)), j + 2)
-              else raise Lex "bad control escape"
+              (* \^@ .. \^_ : codes 64-95 only *)
+              if has (j + 1) andalso ch (j + 1) >= #"@" andalso ch (j + 1) <= #"_"
+              then (SOME (Char.chr (Char.ord (ch (j + 1)) - 64)), j + 2)
+              else raise At ("bad control escape", j - 1, Int.min (j + 2, n))
+          | #"u" => (charCode (j - 1, j + 1, 4, Char.isHexDigit, StringCvt.HEX), j + 5)
           | c =>
               if Char.isDigit c then
-                if has (j + 2) then
-                  case Int.fromString (String.substring (s, j, 3)) of
-                      SOME code => (SOME (Char.chr code), j + 3)
-                    | NONE => raise Lex "bad numeric escape"
-                else raise Lex "bad numeric escape"
-              else if Char.isSpace c then (NONE, skipGap j)
-              else raise Lex ("bad escape: \\" ^ String.str c)
+                (charCode (j - 1, j, 3, Char.isDigit, StringCvt.DEC), j + 3)
+              else if Char.isSpace c then (NONE, skipGap (j - 1) j)
+              else raise At ("bad escape: \\" ^ String.str c, j - 1, j + 1)
 
       fun lexString i =
         let
           fun go (j, acc) =
-            if not (has j) then raise Lex "unterminated string"
+            if not (has j) then raise At ("unterminated string", i - 1, i)
             else case ch j of
                 #"\"" => (Token.STRING (String.implode (List.rev acc)), j + 1)
               | #"\\" =>
@@ -143,25 +164,26 @@ struct
         in go (i, []) end
 
       fun lexChar i =
-        if not (has i) then raise Lex "unterminated char" else
+        if not (has i) then raise At ("unterminated char", i - 2, i) else
         case ch i of
             #"\\" =>
               let val (co, k) = escape (i + 1)
               in case co of
                      SOME c => if has k andalso ch k = #"\""
                                then (Token.CHAR (String.str c), k + 1)
-                               else raise Lex "bad char literal"
-                   | NONE => raise Lex "bad char literal"
+                               else raise At ("bad char literal", i - 2, k)
+                   | NONE => raise At ("bad char literal", i - 2, k)
               end
-          | #"\"" => raise Lex "empty char literal"
+          | #"\"" => raise At ("empty char literal", i - 2, i + 1)
           | c => if has (i + 1) andalso ch (i + 1) = #"\""
                  then (Token.CHAR (String.str c), i + 2)
-                 else raise Lex "bad char literal"
+                 else raise At ("bad char literal", i - 2, i + 1)
 
       fun lexNumber i =
         let
           val start = i
-          val i = if ch i = #"~" then i + 1 else i
+          val neg = ch i = #"~"
+          val i = if neg then i + 1 else i
         in
           if has (i + 1) andalso ch i = #"0" andalso ch (i + 1) = #"w" then
             let
@@ -170,9 +192,15 @@ struct
                               else (false, j0)
               val j = readWhile (j1, fn c => if hex then Char.isHexDigit c
                                              else Char.isDigit c)
+              val () = if neg then raise At ("negative word literal", start, j) else ()
+              val () = if j = j1 then raise At ("word literal without digits", start, j)
+                       else ()
             in (Token.WORD (String.substring (s, start, j - start)), j) end
           else if has (i + 1) andalso ch i = #"0" andalso ch (i + 1) = #"x" then
-            let val j = readWhile (i + 2, Char.isHexDigit)
+            let
+              val j = readWhile (i + 2, Char.isHexDigit)
+              val () = if j = i + 2 then raise At ("hex literal without digits", start, j)
+                       else ()
             in (Token.INT (String.substring (s, start, j - start)), j) end
           else
             let
@@ -185,8 +213,7 @@ struct
                 if has j2 andalso (ch j2 = #"e" orelse ch j2 = #"E") then
                   let
                     val k0 = j2 + 1
-                    val k1 = if has k0 andalso (ch k0 = #"~" orelse ch k0 = #"-")
-                             then k0 + 1 else k0
+                    val k1 = if has k0 andalso ch k0 = #"~" then k0 + 1 else k0
                   in
                     if has k1 andalso Char.isDigit (ch k1)
                       then (true, readWhile (k1, Char.isDigit))
@@ -227,7 +254,7 @@ struct
           in
             if Char.isSpace c then loop (i + 1, acc)
             else if c = #"(" andalso has (i + 1) andalso ch (i + 1) = #"*"
-              then loop (skipComment (i + 2, 1), acc)
+              then loop (skipComment i (i + 2, 1), acc)
             else if c = #"(" then emit (Token.LPAREN, i + 1)
             else if c = #")" then emit (Token.RPAREN, i + 1)
             else if c = #"[" then emit (Token.LBRACK, i + 1)
@@ -240,7 +267,7 @@ struct
             else if c = #"." then
               if has (i + 2) andalso ch (i + 1) = #"." andalso ch (i + 2) = #"."
                 then emit (Token.DOTDOTDOT, i + 3)
-                else raise Lex "unexpected '.'"
+                else raise At ("unexpected '.'", i, i + 1)
             else if c = #"\"" then emit (lexString (i + 1))
             else if c = #"#" andalso has (i + 1) andalso ch (i + 1) = #"\"" then
               emit (lexChar (i + 2))
@@ -265,9 +292,17 @@ struct
                           | "#" => Token.HASH
                           | _ => Token.ID sym
               in emit (t, j) end
-            else raise Lex ("illegal character: " ^ String.str c)
+            else raise At ("illegal character: " ^ String.str c, i, i + 1)
           end
-    in loop (0, []) end
+    in
+      Tokens (loop (0, []))
+      handle At (msg, lo, hi) => Error { message = msg, span = spanOf (lo, hi) }
+    end
+
+  fun tokenize s =
+    case tokenizeResult s of
+        Tokens toks => toks
+      | Error { message, ... } => raise Lex message
 
   fun tokensOnly s = List.map (fn (t, _) => t) (tokenize s)
 end
