@@ -91,6 +91,31 @@ struct
           val line = bsearch (0, numLines - 1)
         in { line = line, col = idx - Vector.sub (lineStarts, line) } : Pos.pos end
 
+      (* The character at index i for a message, and the index after it: all the
+         bytes of a UTF-8 character, or a \ddd escape of a byte that starts none. *)
+      fun charAt i =
+        let
+          val c = Char.ord (ch i)
+          fun byte (k, lo, hi) =
+            has (i + k) andalso Char.ord (ch (i + k)) >= lo
+            andalso Char.ord (ch (i + k)) <= hi
+          fun more k = byte (k, 0x80, 0xBF)
+          val len =
+            if c < 0x80 then 1
+            else if c >= 0xC2 andalso c <= 0xDF andalso more 1 then 2
+            else if c >= 0xE0 andalso c <= 0xEF
+                 andalso byte (1, if c = 0xE0 then 0xA0 else 0x80,
+                               if c = 0xED then 0x9F else 0xBF)
+                 andalso more 2 then 3
+            else if c >= 0xF0 andalso c <= 0xF4
+                 andalso byte (1, if c = 0xF0 then 0x90 else 0x80,
+                               if c = 0xF4 then 0x8F else 0xBF)
+                 andalso more 2 andalso more 3 then 4
+            else 0
+        in if len = 0 then ("\\" ^ Int.toString c, i + 1)
+           else (String.substring (s, i, len), i + len)
+        end
+
       fun spanOf (a, b) = { lo = posOf a, hi = posOf b } : Pos.span
 
       (* `start` is where the outermost comment opens *)
@@ -148,7 +173,9 @@ struct
               if Char.isDigit c then
                 (charCode (j - 1, j, 3, Char.isDigit, StringCvt.DEC), j + 3)
               else if Char.isSpace c then (NONE, skipGap (j - 1) j)
-              else raise At ("bad escape: \\" ^ String.str c, j - 1, j + 1)
+              else
+                let val (text, next) = charAt j
+                in raise At ("bad escape: \\" ^ text, j - 1, next) end
 
       fun lexString i =
         let
@@ -292,7 +319,9 @@ struct
                           | "#" => Token.HASH
                           | _ => Token.ID sym
               in emit (t, j) end
-            else raise At ("illegal character: " ^ String.str c, i, i + 1)
+            else
+              let val (text, next) = charAt i
+              in raise At ("illegal character: " ^ text, i, next) end
           end
     in
       Tokens (loop (0, []))
