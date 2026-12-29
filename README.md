@@ -59,23 +59,26 @@ in the analyzed source. Basis/imported names are **not** tracked, so shadowing
 ### `dead-open`
 An `open M` whose imported names are provably unused. It fires only when the
 remainder of the open's scope contains **neither** a qualified `M.x` reference
-**nor** any free (otherwise-unbound, non-basis) identifier that could have come
-from `M`. Since an `open` introduces unknown names, this is intentionally
-conservative: any unresolved bare identifier (including a basis function not in
-the built-in pervasive list, or a capitalised name that might be an imported
-constructor) keeps the open alive. High precision, deliberately limited recall.
+**nor** any value, type or structure name that could have come from `M`. Since
+an `open` introduces unknown names and may rebind known ones, this is
+intentionally conservative: any name not bound *after* the open keeps it alive,
+including basis names such as `length`, `+` or `int`. An open directly inside a
+`struct ... end` body is never reported, because it re-exports its names as
+components of the structure. High precision, deliberately limited recall.
 
 ### `redundant-parens`
 The `sml-mlast` parser drops grouping parentheses, so this rule works on the
 **token stream** instead of the AST. It flags two trivially-redundant shapes:
 an atom in parentheses — `( x )`, `( 42 )` — and directly doubled parentheses —
-`(( e ))`. Parentheses that disambiguate application, infix, or tuples are never
-touched.
+`(( e ))`. Parentheses that disambiguate application, infix, or tuples, and
+those of a functor application `F (S)`, are never touched. The suggested fix is
+the atom as written in the source, with a space where it would otherwise join
+its neighbour (`f(x)` becomes `f x`).
 
 ### `nonexhaustive`
 A best-effort exhaustiveness check. It fires only for a `case`/`fn` whose arms
-are **all** constructors of a single datatype **declared in the same file**,
-with no wildcard or variable catch-all, that miss at least one constructor (the
+are **all** constructors of a single datatype **declared in the same file** and
+in scope at the match, with no wildcard or variable catch-all, that miss at least one constructor (the
 missing ones are listed in declaration order). Lists, records, literals, tuples,
 and out-of-file/basis types are not analyzed — full exhaustiveness needs type
 information, which is out of scope here.
@@ -150,20 +153,19 @@ fun describe size =
   end
 
 --- lint report ---
-0:0-0:12 [hint] dead-open: unused open of `Helpers` (no qualified or free reference to it)
 2:0-2:64 [hint] naming: constructor `circle` should start with an upper-case letter
 5:2-7:23 [warning] nonexhaustive: non-exhaustive match on datatype `shape`: missing `Triangle`
 11:8-11:12 [warning] shadow: binding of `size` shadows an earlier binding
 12:8-12:13 [warning] unused: unused value `label`
 14:17-14:23 [hint] redundant-parens: redundant parentheses around `size`
 
-6 issue(s): 0 error(s), 3 warning(s), 3 hint(s)
+5 issue(s): 0 error(s), 3 warning(s), 2 hint(s)
 ```
 
-One snippet, all six rules: the `open Helpers` is never used; the constructor
-`circle` is lower-case; the `case` is missing `Triangle`; the inner `val size`
+One snippet, five of the six rules: the constructor `circle` is lower-case; the `case` is missing `Triangle`; the inner `val size`
 shadows the parameter `size`; `label` is bound but never used; and the
-parentheses around `size` are redundant.
+parentheses around `size` are redundant. The `open Helpers` is not reported,
+because `Helpers` could export the `*` that the code uses.
 
 ## Build & test
 
@@ -203,14 +205,14 @@ examples/
   demo.sml     lint a messy module, print the report
 test/
   harness.sml  shared assertion harness
-  test.sml     golden vectors: one snippet per rule (47 checks)
+  test.sml     golden vectors: one snippet per rule (103 checks)
   entry.sml / main.sml
 tools/polybuild  Poly/ML build wrapper
 ```
 
 ## Tests
 
-47 deterministic checks. Each rule has positive snippets (asserting the exact
+103 deterministic checks. Each rule has positive snippets (asserting the exact
 rule id, severity, message AND span via `diagToString`) and negative snippets
 (asserting clean source produces no diagnostics), plus coverage of the per-rule
 entry points, deterministic span ordering, the rendered `report`, and clean

@@ -26,14 +26,19 @@
                        the analyzed source). Basis/imported names are NOT tracked,
                        so shadowing `map`, `List`, etc. is never reported.
    - "dead-open"       an `open M` whose imported names are provably unused: the
-                       remainder of its scope contains neither a qualified `M.x`
-                       reference nor ANY free (otherwise-unbound) bare identifier
-                       that could have come from `M`. Conservative by design.
+                       remainder of its scope contains no qualified `M.x`
+                       reference and no value, type or structure name that could
+                       have come from `M`, that is, any name not bound after the
+                       `open` (an earlier or basis binding of the name does not
+                       count: the `open` may rebind it). An `open` directly in a
+                       `struct ... end` body is never reported, because it
+                       re-exports its names. Conservative by design.
    - "redundant-parens" trivially redundant grouping parentheses detected on the
                        token stream (the AST drops grouping parens): an atom in
                        parens `( x )` / `( 42 )`, or doubled parens `(( e ))`.
+                       The parentheses of a functor application are required.
    - "nonexhaustive"   a `case`/`fn` match over a datatype DECLARED IN THE SAME
-                       FILE whose arms are all constructors of that datatype, miss
+                       FILE and in scope at the match, whose arms are all constructors of that datatype, miss
                        at least one constructor, and have no wildcard/variable
                        catch-all. Lists/records/literals and out-of-file types are
                        not analyzed (full exhaustiveness needs type info).
