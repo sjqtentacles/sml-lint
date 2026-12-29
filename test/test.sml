@@ -52,6 +52,21 @@ struct
         (["0:24-0:25 [hint] unused: unused variable `b`"],
          diags "fun f p = case p of (a, b) => a")
 
+      val () = section "layered patterns: the span is that of the variable"
+      val () = checkStringList "unused layered parameter"
+        (["0:7-0:8 [hint] unused: unused parameter `x`"],
+         diags "fun f (x as (a, b)) = a + b")
+      val () = checkStringList "longer name, on its own line"
+        (["1:2-1:7 [hint] unused: unused parameter `whole`"],
+         diags "fun f (\n  whole as\n  (a, b)) = a + b")
+      val () = checkStringList "nested layered patterns"
+        (["0:7-0:8 [hint] unused: unused parameter `x`",
+          "0:12-0:13 [hint] unused: unused parameter `y`"],
+         diags "fun f (x as y as (a, b)) = a + b")
+      val () = checkStringList "shadowing by a layered variable"
+        (["1:7-1:8 [warning] shadow: binding of `x` shadows an earlier binding"],
+         diags "val x = 1\nfun f (x as (a, b)) = (x, a, b)")
+
       val () = section "unused: top-level not flagged (treated as exported)"
       val () = checkStringList "top-level val never flagged"
         ([], diags "val publicValue = 42")

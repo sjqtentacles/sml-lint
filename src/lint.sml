@@ -163,12 +163,12 @@ struct
      be) a constructor: known constructors, and - conservatively - any
      capitalised name (these are almost always nullary constructors, possibly
      imported, and treating them as bindings would risk false positives). *)
-  fun patVars conSet p acc =
-    case patNode p of
+  fun patVars conSet whole acc =
+    case patNode whole of
       PWild => acc
     | PVar v =>
         if elem (v, conSet) orelse elem (v, builtinCons) orelse startsUpperAlpha v
-        then acc else (v, patSpan p) :: acc
+        then acc else (v, patSpan whole) :: acc
     | PLit _ => acc
     | PTuple ps => List.foldl (fn (p, a) => patVars conSet p a) acc ps
     | PList ps => List.foldl (fn (p, a) => patVars conSet p a) acc ps
@@ -180,7 +180,12 @@ struct
     | PAs (v, p) =>
         let val acc' = patVars conSet p acc
         in if elem (v, conSet) orelse startsUpperAlpha v then acc'
-           else (v, patSpan p) :: acc'
+           else
+             (* the node starts at v; its inner pattern has its own span *)
+             let val lo as { line, col } = #lo (patSpan whole)
+             in (v, Pos.mkSpan (lo, { line = line, col = col + String.size v }))
+                :: acc'
+             end
         end
 
   (* ----------------------------------------------------------------- *)
