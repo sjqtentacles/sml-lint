@@ -156,6 +156,82 @@ struct
     in { conSet = dedup (builtinCons @ List.foldl ofDec [] allDecs) } end
 
   (* ----------------------------------------------------------------- *)
+  (* where to report                                                   *)
+  (* ----------------------------------------------------------------- *)
+
+  (* A parenthesised phrase is the node of what is inside, with a span that
+     includes the parentheses. A `locate` gives the span without them: of the
+     variable of a PVar or PAs, and of an EFn or ECase. *)
+  type locate = { var : pat -> span, match : exp -> span }
+
+  (* From the tree alone. The phrase ends where its last part `inner` does, so
+     what follows that is the closing parentheses; this assumes that they, and
+     the opening ones, have no space or comment between them. *)
+  val fromTree : locate =
+    let
+      fun strip ({ lo, hi } : span, k) : span =
+        { lo = { line = #line lo, col = #col lo + k },
+          hi = { line = #line hi, col = #col hi - k } }
+      fun closers ({ hi, ... } : span, { hi = inner, ... } : span) =
+        if #line hi = #line inner then #col hi - #col inner else 0
+      fun var p =
+        case patNode p of
+          PAs (v, inner) =>
+            let val { lo as { line, col }, ... } =
+                  strip (patSpan p, closers (patSpan p, patSpan inner))
+            in { lo = lo, hi = { line = line, col = col + String.size v } } end
+        | PVar v =>
+            let val sp as { lo, hi } = patSpan p
+            in (* `(v)`; a wider one may be `op v` *)
+              if #line lo = #line hi andalso #col hi - #col lo = String.size v + 2
+              then strip (sp, 1) else sp
+            end
+        | _ => patSpan p
+      fun match e =
+        let
+          fun upTo arms =
+            strip (expSpan e, closers (expSpan e, expSpan (#2 (List.last arms))))
+        in case expNode e of
+             EFn arms => upTo arms
+           | ECase (_, arms) => upTo arms
+           | _ => expSpan e
+        end
+    in { var = var, match = match } end
+
+  (* Exactly, from the tokens the tree was parsed from. *)
+  fun fromTokens (ptokens : Lexer.ptoken list) : locate =
+    let
+      val toks = Vector.fromList ptokens
+      fun tk i = #1 (Vector.sub (toks, i))
+      fun sp i = #2 (Vector.sub (toks, i))
+      fun before' (a : pos, b : pos) =
+        #line a < #line b orelse (#line a = #line b andalso #col a < #col b)
+      (* index of the first token at or after a position *)
+      fun indexAt p =
+        let
+          fun search (lo, hi) =
+            if lo >= hi then lo
+            else
+              let val mid = (lo + hi) div 2
+              in if before' (#lo (sp mid), p) then search (mid + 1, hi)
+                 else search (lo, mid) end
+        in search (0, Vector.length toks) end
+      fun skipParens i = if tk i = Token.LPAREN then skipParens (i + 1) else i
+      fun strip ({ lo, hi } : span) : span =
+        let
+          val first = indexAt lo
+          val inner = skipParens first
+        in { lo = #lo (sp inner), hi = #hi (sp (indexAt hi - 1 - (inner - first))) }
+        end
+      fun var p =
+        case patNode p of
+          PAs _ =>
+            let val i = skipParens (indexAt (#lo (patSpan p)))
+            in sp (if tk i = Token.OP then i + 1 else i) end
+        | _ => strip (patSpan p)
+    in { var = var, match = strip o expSpan } end
+
+  (* ----------------------------------------------------------------- *)
   (* binding-variable extraction from patterns                         *)
   (* ----------------------------------------------------------------- *)
 
@@ -163,24 +239,24 @@ struct
      be) a constructor: known constructors, and - conservatively - any
      capitalised name (these are almost always nullary constructors, possibly
      imported, and treating them as bindings would risk false positives). *)
-  fun patVars conSet p acc =
-    case patNode p of
+  fun patVars at conSet whole acc =
+    case patNode whole of
       PWild => acc
     | PVar v =>
         if elem (v, conSet) orelse elem (v, builtinCons) orelse startsUpperAlpha v
-        then acc else (v, patSpan p) :: acc
+        then acc else (v, #var (at : locate) whole) :: acc
     | PLit _ => acc
-    | PTuple ps => List.foldl (fn (p, a) => patVars conSet p a) acc ps
-    | PList ps => List.foldl (fn (p, a) => patVars conSet p a) acc ps
+    | PTuple ps => List.foldl (fn (p, a) => patVars at conSet p a) acc ps
+    | PList ps => List.foldl (fn (p, a) => patVars at conSet p a) acc ps
     | PRecord (fs, _) =>
-        List.foldl (fn ((_, p), a) => patVars conSet p a) acc fs
-    | PCon (_, p) => patVars conSet p acc
-    | PInfix (_, a, b) => patVars conSet b (patVars conSet a acc)
-    | PTyped (p, _) => patVars conSet p acc
+        List.foldl (fn ((_, p), a) => patVars at conSet p a) acc fs
+    | PCon (_, p) => patVars at conSet p acc
+    | PInfix (_, a, b) => patVars at conSet b (patVars at conSet a acc)
+    | PTyped (p, _) => patVars at conSet p acc
     | PAs (v, p) =>
-        let val acc' = patVars conSet p acc
+        let val acc' = patVars at conSet p acc
         in if elem (v, conSet) orelse startsUpperAlpha v then acc'
-           else (v, patSpan p) :: acc'
+           else (v, #var at whole) :: acc'
         end
 
   (* ----------------------------------------------------------------- *)
@@ -281,7 +357,7 @@ struct
   (* rule: unused bindings                                             *)
   (* ----------------------------------------------------------------- *)
 
-  fun unusedBindings prog =
+  fun unusedAt at prog =
     let
       val (allDecs, _) = collectAll prog
       val { conSet } = datatypeInfo allDecs
@@ -296,7 +372,7 @@ struct
       fun vArm (p, e) =
         let
           val used = refsExp (e, [])
-          val vars = patVars conSet p []
+          val vars = patVars at conSet p []
         in
           List.app (fn (v, sp) =>
                       if elem (v, used) then () else flagVar Hint "variable" (v, sp))
@@ -341,7 +417,7 @@ struct
                    (fn (v, sp) =>
                       if elem (v, used) then ()
                       else flagVar Warning "value" (v, sp))
-                   (patVars conSet p []))
+                   (patVars at conSet p []))
               binds
         | DFun (_, funs) =>
             List.app
@@ -364,7 +440,7 @@ struct
                       let
                         val used = refsExp (body, [])
                         val vars =
-                          List.concat (List.map (fn p => patVars conSet p []) pats)
+                          List.concat (List.map (fn p => patVars at conSet p []) pats)
                       in
                         List.app
                           (fn (v, sp) =>
@@ -401,7 +477,7 @@ struct
   (* rule: shadowing                                                   *)
   (* ----------------------------------------------------------------- *)
 
-  fun shadowing prog =
+  fun shadowingAt at prog =
     let
       val (allDecs, _) = collectAll prog
       val { conSet } = datatypeInfo allDecs
@@ -416,7 +492,7 @@ struct
           (fn ((v, sp), e) => (if elem (v, e) then emit (sp, v) else (); v :: e))
           env vs
       fun extend env vs = List.foldl (fn ((v, _), e) => v :: e) env vs
-      fun bindPat env p = intro env (patVars conSet p [])
+      fun bindPat env p = intro env (patVars at conSet p [])
 
       fun sExp env e =
         case expNode e of
@@ -446,7 +522,7 @@ struct
             (List.app (fn (_, e) => sExp env e) binds;
              intro env
                (List.concat
-                  (List.map (fn (p, _) => patVars conSet p []) binds)))
+                  (List.map (fn (p, _) => patVars at conSet p []) binds)))
         | DFun (_, funs) =>
             let
               val names =
@@ -495,7 +571,7 @@ struct
   and bound1 conSet d =
     case decNode d of
       DVal (_, binds, _) =>
-        List.concat (List.map (fn (p, _) => patVars conSet p []) binds)
+        List.concat (List.map (fn (p, _) => patVars fromTree conSet p []) binds)
     | DFun (_, funs) =>
         List.mapPartial
           (fn (nm, _) =>
@@ -762,7 +838,7 @@ struct
   (* rule: non-exhaustive match (datatypes declared in the same file)  *)
   (* ----------------------------------------------------------------- *)
 
-  fun nonExhaustive prog =
+  fun nonExhaustiveAt (at : locate) prog =
     let
       val (_, allExps) = collectAll prog
       val out = ref ([] : diagnostic list)
@@ -822,8 +898,8 @@ struct
       List.app
         (fn (e, datatypes) =>
            case expNode e of
-             ECase (_, arms) => analyze (arms, expSpan e, datatypes)
-           | EFn arms => analyze (arms, expSpan e, datatypes)
+             ECase (_, arms) => analyze (arms, #match at e, datatypes)
+           | EFn arms => analyze (arms, #match at e, datatypes)
            | _ => ())
         allExps;
       List.rev (!out)
@@ -833,7 +909,7 @@ struct
   (* rule: naming conventions                                          *)
   (* ----------------------------------------------------------------- *)
 
-  fun naming prog =
+  fun namingAt (at : locate) prog =
     let
       val (allDecs, _) = collectAll prog
       val { conSet } = datatypeInfo allDecs
@@ -849,7 +925,7 @@ struct
                  case patNode p of
                    PVar v =>
                      if not (elem (v, conSet)) andalso startsUpperAlpha v
-                     then emit (patSpan p,
+                     then emit (#var at p,
                                 "value `" ^ v
                                 ^ "` should start with a lower-case letter")
                      else ()
@@ -895,13 +971,11 @@ struct
   (* rule: redundant parentheses (token-level)                         *)
   (* ----------------------------------------------------------------- *)
 
-  (* Run the frontend with every failure turned into `Parse`. Besides its own
-     exceptions, the lexer lets `Chr` escape for a code such as "\999". *)
+  (* Run the frontend with every failure turned into `Parse`. *)
   fun frontend f src =
     f src
     handle Parser.Parse m => raise Parse m
          | Lexer.Lex m => raise Parse m
-         | Chr => raise Parse "character escape out of range"
          | Overflow => raise Parse "number out of range"
          | Subscript => raise Parse "malformed input"
          | Size => raise Parse "malformed input"
@@ -1055,12 +1129,18 @@ struct
   (* assembly                                                          *)
   (* ----------------------------------------------------------------- *)
 
-  fun lintProgram prog =
-    unusedBindings prog
-    @ shadowing prog
+  fun programRules at prog =
+    unusedAt at prog
+    @ shadowingAt at prog
     @ deadOpen prog
-    @ nonExhaustive prog
-    @ naming prog
+    @ nonExhaustiveAt at prog
+    @ namingAt at prog
+
+  val unusedBindings = unusedAt fromTree
+  val shadowing = shadowingAt fromTree
+  val nonExhaustive = nonExhaustiveAt fromTree
+  val naming = namingAt fromTree
+  val lintProgram = programRules fromTree
 
   fun cmpPos ({line = l1, col = c1} : pos, {line = l2, col = c2} : pos) =
     case Int.compare (l1, l2) of EQUAL => Int.compare (c1, c2) | r => r
@@ -1095,12 +1175,11 @@ struct
         | msort xs = let val (a, b) = split xs in merge (msort a, msort b) end
     in msort xs end
 
-  fun parseSrc src =
-    frontend Parser.parseString src
-
   fun lint src =
-    let val prog = parseSrc src
-    in sortDiags (lintProgram prog @ redundantParens src) end
+    let
+      val toks = frontend Lexer.tokenize src
+      val prog = frontend Parser.parse toks
+    in sortDiags (programRules (fromTokens toks) prog @ redundantParens src) end
 
   fun report src =
     let

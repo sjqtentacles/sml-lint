@@ -78,7 +78,10 @@ sig
   (* "l0:c0-l1:c1 [severity] rule: message" *)
   val diagToString     : diagnostic -> string
 
-  (* per-rule entry points over an already-parsed program (unsorted) *)
+  (* per-rule entry points over an already-parsed program (unsorted). The tree
+     does not say where a parenthesised phrase starts inside its parentheses:
+     in `( x as p )`, with spaces there, the reported column can be off. `lint`
+     reads the tokens and is exact. *)
   val unusedBindings   : Ast.program -> diagnostic list
   val shadowing        : Ast.program -> diagnostic list
   val deadOpen         : Ast.program -> diagnostic list

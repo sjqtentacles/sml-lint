@@ -52,6 +52,44 @@ struct
         (["0:24-0:25 [hint] unused: unused variable `b`"],
          diags "fun f p = case p of (a, b) => a")
 
+      val () = section "layered patterns: the span is that of the variable"
+      val () = checkStringList "unused layered parameter"
+        (["0:7-0:8 [hint] unused: unused parameter `x`"],
+         diags "fun f (x as (a, b)) = a + b")
+      val () = checkStringList "longer name, on its own line"
+        (["1:2-1:7 [hint] unused: unused parameter `whole`"],
+         diags "fun f (\n  whole as\n  (a, b)) = a + b")
+      val () = checkStringList "nested layered patterns"
+        (["0:7-0:8 [hint] unused: unused parameter `x`",
+          "0:12-0:13 [hint] unused: unused parameter `y`"],
+         diags "fun f (x as y as (a, b)) = a + b")
+      val () = checkStringList "shadowing by a layered variable"
+        (["1:7-1:8 [warning] shadow: binding of `x` shadows an earlier binding"],
+         diags "val x = 1\nfun f (x as (a, b)) = (x, a, b)")
+
+      val () = checkStringList "after op"
+        (["0:10-0:11 [hint] unused: unused parameter `x`"],
+         diags "fun f (op x as (a, b)) = a + b")
+
+      val () = section "parentheses are not part of what is reported"
+      val () = checkStringList "parameter, with spaces and a comment"
+        (["0:9-0:10 [hint] unused: unused parameter `x`",
+          "0:22-0:23 [hint] unused: unused parameter `y`"],
+         List.filter (String.isSubstring "unused") (diags "fun f ( (x)) ((* c *) y ) = 1"))
+      val () = checkStringList "layered, with spaces"
+        (["0:9-0:10 [hint] unused: unused parameter `x`"],
+         List.filter (String.isSubstring "unused")
+           (diags "fun f ( (x as ((a, b)) ) ) = a + b"))
+      val () = checkStringList "let-bound value"
+        (["0:17-0:18 [warning] unused: unused value `x`"],
+         List.filter (String.isSubstring "unused") (diags "val r = let val (x) = 1 in 2 end"))
+      val () = checkStringList "name of a value"
+        (["0:5-0:6 [hint] naming: value `X` should start with a lower-case letter"],
+         List.filter (String.isSubstring "naming") (diags "val (X) = 1"))
+      val () = checkStringList "case"
+        (["1:12-1:30 [warning] nonexhaustive: non-exhaustive match on datatype `d`: missing `R`"],
+         List.filter (String.isSubstring "nonexh") (diags "datatype d = L | R\nfun f x = ( case x of L => (1) )"))
+
       val () = section "unused: top-level not flagged (treated as exported)"
       val () = checkStringList "top-level val never flagged"
         ([], diags "val publicValue = 42")
@@ -279,6 +317,14 @@ struct
       val () = checkStringList "shadowing"
         (["1:16-1:17 [warning] shadow: binding of `x` shadows an earlier binding"],
          pdiags Lint.shadowing "val x = 1\nval y = let val x = 2 in x + x end")
+      val () = checkStringList "unusedBindings: parenthesised variables"
+        (["0:7-0:8 [hint] unused: unused parameter `x`",
+          "0:21-0:22 [hint] unused: unused parameter `y`",
+          "0:26-0:28 [hint] unused: unused parameter `zz`"],
+         pdiags Lint.unusedBindings "fun f (x as (a, b)) (y) ((zz as [])) = (a, b)")
+      val () = checkStringList "nonExhaustive: parenthesised fn"
+        (["1:10-1:19 [warning] nonexhaustive: non-exhaustive match on datatype `d`: missing `R`"],
+         pdiags Lint.nonExhaustive "datatype d = L | R\nval f = ((fn L => 1))")
       val () = checkStringList "deadOpen"
         (["0:0-0:8 [hint] dead-open: unused open of `Foo` (no qualified or free reference to it)"],
          pdiags Lint.deadOpen "open Foo\nval x = 3")

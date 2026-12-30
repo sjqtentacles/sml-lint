@@ -4,6 +4,8 @@ structure Parser :> PARSER =
 struct
   open Ast
   exception Parse of string
+  type error = { message : string, span : Pos.span, lexical : bool }
+  datatype 'a result = Ok of 'a | Error of error
 
   datatype assoc = LeftA | RightA
 
@@ -22,6 +24,8 @@ struct
   val spansRef = ref (Vector.fromList ([] : Pos.span list))
   val posRef = ref 0
   val fixityRef = ref defaultFixity
+  (* where a failure is, when that is not the token at the cursor *)
+  val failSpanRef = ref (NONE : Pos.span option)
 
   fun peek () = Vector.sub (!toksRef, !posRef) handle Subscript => Token.EOF
   fun peekN k = Vector.sub (!toksRef, !posRef + k) handle Subscript => Token.EOF
@@ -48,6 +52,8 @@ struct
   fun spanList ws =
     { lo = loOfW (List.hd ws), hi = #hi (spanOfW (List.last ws)) } : span
 
+  fun failAt sp msg = (failSpanRef := SOME sp; raise Parse msg)
+
   fun expect t =
     if peek () = t then adv ()
     else raise Parse ("expected " ^ Token.toString t ^ ", got "
@@ -62,6 +68,26 @@ struct
     fixityRef := (s, (prec, assoc)) :: List.filter (fn (k, _) => k <> s) (!fixityRef)
   fun removeFixity s =
     fixityRef := List.filter (fn (k, _) => k <> s) (!fixityRef)
+
+  (* A fixity directive does not outlive the let / local / struct phrase it
+     occurs in: run `f`, then put the fixity table back. *)
+  fun scoped f =
+    let
+      val saved = !fixityRef
+      val r = f ()
+    in fixityRef := saved; r end
+
+  (* Repeat the directives of a declaration list that are still in force after
+     it: those at its own level and in the second part of a `local`. *)
+  fun redoFixity ds =
+    List.app
+      (fn d =>
+          case decNode d of
+              DInfix (p, ids) => List.app (fn i => addFixity (i, p, LeftA)) ids
+            | DInfixr (p, ids) => List.app (fn i => addFixity (i, p, RightA)) ids
+            | DNonfix ids => List.app removeFixity ids
+            | DLocal (_, ds2) => redoFixity ds2
+            | _ => ()) ds
 
   fun peekInfixOp () =
     case peek () of
@@ -133,19 +159,40 @@ struct
          | _ => e
     end
 
+  (* `andalso` binds tighter than `orelse`, and both tighter than `handle`;
+     each associates to the left. *)
   and expOr () =
-    let val e = expAnd ()
-    in case peek () of
-           Token.ORELSE => (adv (); mk (loOfW e) (EOrelse (e, exp ())))
-         | _ => e
-    end
+    let
+      fun loop e =
+        case peek () of
+            Token.ORELSE =>
+              (adv ();
+               let val r = operand expAnd
+               in loop (mk (loOfW e) (EOrelse (e, r))) end)
+          | _ => e
+    in loop (expAnd ()) end
 
   and expAnd () =
-    let val e = expTyped ()
-    in case peek () of
-           Token.ANDALSO => (adv (); mk (loOfW e) (EAndalso (e, exp ())))
-         | _ => e
-    end
+    let
+      fun loop e =
+        case peek () of
+            Token.ANDALSO =>
+              (adv ();
+               let val r = operand expTyped
+               in loop (mk (loOfW e) (EAndalso (e, r))) end)
+          | _ => e
+    in loop (expTyped ()) end
+
+  (* right operand of andalso/orelse: a keyword form extends as far right as
+     possible, anything else is parsed at the operator's own level *)
+  and operand level =
+    case peek () of
+        Token.FN => exp ()
+      | Token.CASE => exp ()
+      | Token.IF => exp ()
+      | Token.WHILE => exp ()
+      | Token.RAISE => exp ()
+      | _ => level ()
 
   and expTyped () =
     let val e = infexp ()
@@ -210,7 +257,7 @@ struct
       | t => raise Parse ("expected expression, got " ^ Token.toString t)
     end
 
-  and parseLet () =
+  and parseLet () = scoped (fn () =>
     let val lo = curLo () in
     (expect Token.LET;
      let val ds = parseDecs (fn t => t = Token.IN)
@@ -224,7 +271,7 @@ struct
           val body = case es of [e] => e | _ => (ESeq es, spanList es)
         in expect Token.END; mk lo (ELet (ds, body)) end
      end)
-    end
+    end)
 
   and parseParenExp () =
     let val lo = curLo () in
@@ -234,7 +281,7 @@ struct
        | _ =>
            let val e1 = exp ()
            in case peek () of
-                  Token.RPAREN => (adv (); e1)
+                  Token.RPAREN => (adv (); mk lo (expNode e1))
                 | Token.COMMA =>
                     let
                       fun rest acc =
@@ -314,8 +361,9 @@ struct
            Token.COLON => (adv (); mk (loOfW p) (PTyped (p, ty ())))
          | Token.AS =>
              (case patNode p of
-                  PVar id => (adv (); mk (loOfW p) (PAs (id, pat ())))
-                | _ => raise Parse "as requires a variable")
+                  PVar id =>
+                    (unqualifiedAt (spanOfW p) id; adv (); mk (loOfW p) (PAs (id, pat ())))
+                | _ => failAt (spanOfW p) "as requires a variable")
          | _ => p
     end
 
@@ -364,7 +412,7 @@ struct
              | t => raise Parse ("expected id after op, got " ^ Token.toString t))
       | Token.INT s => (adv (); mk lo (PLit (LInt s)))
       | Token.WORD s => (adv (); mk lo (PLit (LWord s)))
-      | Token.REAL s => (adv (); mk lo (PLit (LReal s)))
+      | Token.REAL _ => raise Parse "real literal in pattern"
       | Token.STRING s => (adv (); mk lo (PLit (LString s)))
       | Token.CHAR s => (adv (); mk lo (PLit (LChar s)))
       | Token.LPAREN => parseParenPat ()
@@ -381,7 +429,7 @@ struct
        | _ =>
            let val p1 = pat ()
            in case peek () of
-                  Token.RPAREN => (adv (); p1)
+                  Token.RPAREN => (adv (); mk lo (patNode p1))
                 | Token.COMMA =>
                     let
                       fun rest acc =
@@ -427,7 +475,12 @@ struct
                              Token.EQUALS => (adv (); pat ())
                            | _ => (PVar lab, spanAt (!posRef - 1))
                in case peek () of
-                      Token.COMMA => (adv (); fields ((lab, p) :: acc, flex))
+                      Token.COMMA =>
+                        (adv ();
+                         case peek () of
+                             Token.RBRACE =>
+                               raise Parse "expected label after , in record pattern"
+                           | _ => fields ((lab, p) :: acc, flex))
                     | _ => finish ((lab, p) :: acc, flex)
                end
      in fields ([], false) end)
@@ -519,7 +572,8 @@ struct
                              case peek () of
                                  Token.COMMA => (adv (); loop (s :: acc))
                                | _ => List.rev (s :: acc))
-                        | _ => List.rev acc
+                        | t => raise Parse ("expected type variable, got "
+                                            ^ Token.toString t)
                     val tvs = loop []
                   in expect Token.RPAREN; tvs end)
              | _ => [])
@@ -577,7 +631,9 @@ struct
        val tvs = parseTyvarSeq ()
        fun clause () =
          let
+           val nameLo = curLo ()
            val name = parseVid ()
+           val nameSpan = { lo = nameLo, hi = prevHi () } : span
            fun args acc =
              if patAtomStarts (peek ()) then args (patAtom () :: acc)
              else List.rev acc
@@ -585,18 +641,24 @@ struct
            val ret = case peek () of Token.COLON => (adv (); SOME (ty ()))
                                    | _ => NONE
            val _ = expect Token.EQUALS
+           val () = if null ps
+                    then failAt nameSpan ("fun " ^ name ^ " has no argument pattern")
+                    else ()
            val body = exp ()
-         in (name, { pats = ps, ret = ret, body = body }) end
+         in (name, nameSpan, { pats = ps, ret = ret, body = body }) end
        fun clauses (nm, cs) =
          case peek () of
              Token.BAR =>
                (adv ();
-                let val (_, c) = clause ()
-                in clauses (nm, c :: cs) end)
+                let val (nm2, sp2, c) = clause ()
+                in if nm2 = nm then clauses (nm, c :: cs)
+                   else failAt sp2 ("clauses of fun " ^ nm
+                                     ^ " have a different name: " ^ nm2)
+                end)
            | _ => (nm, List.rev cs)
        fun functions acc =
          let
-           val (nm, c) = clause ()
+           val (nm, _, c) = clause ()
            val fdef = clauses (nm, [c])
          in case peek () of
                 Token.AND => (adv (); functions (fdef :: acc))
@@ -605,18 +667,33 @@ struct
      in mk lo (DFun (tvs, functions [])) end)
     end
 
+  (* a name being bound must not be qualified (no "A.x") *)
+  and unqualified s = unqualifiedAt (curSpan ()) s
+
+  and unqualifiedAt sp s =
+    if Char.contains s #"." then
+      failAt sp ("qualified name in binding position: " ^ s)
+    else ()
+
   and parseVid () =
     case peek () of
-        Token.ID s => (adv (); s)
+        Token.ID s => (unqualified s; adv (); s)
       | Token.OP =>
           (adv ();
            case peek () of
-               Token.ID s => (adv (); s)
+               Token.ID s => (unqualified s; adv (); s)
              | Token.EQUALS => (adv (); "=")
              | t => raise Parse ("expected id after op, got " ^ Token.toString t))
       | t => raise Parse ("expected identifier, got " ^ Token.toString t)
 
   and parseTyConName () =
+    case peek () of
+        Token.ID s => (unqualified s; adv (); s)
+      | t => raise Parse ("expected type constructor name, got "
+                          ^ Token.toString t)
+
+  (* `where type` names an existing, possibly qualified, constructor *)
+  and parseLongTyCon () =
     case peek () of
         Token.ID s => (adv (); s)
       | t => raise Parse ("expected type constructor name, got "
@@ -724,32 +801,32 @@ struct
   and parseLocal () =
     let val lo = curLo () in
     (expect Token.LOCAL;
-     let val d1 = parseDecs (fn t => t = Token.IN)
-     in expect Token.IN;
-        let val d2 = parseDecs (fn t => t = Token.END)
-        in expect Token.END; mk lo (DLocal (d1, d2)) end
-     end)
+     let
+       val (d1, d2) = scoped (fn () =>
+         let
+           val d1 = parseDecs (fn t => t = Token.IN)
+           val () = expect Token.IN
+         in (d1, parseDecs (fn t => t = Token.END)) end)
+     in redoFixity d2; expect Token.END; mk lo (DLocal (d1, d2)) end)
     end
 
   and parseInfix isRight =
     let val lo = curLo () in
     (adv ();
      let
-       (* Fixity precedence: convert via `IntInf` (never overflows) and bound to
-          the portable signed-32-bit range, so an out-of-range precedence in a
-          malformed `infix` declaration defaults to 0 identically on MLton and
-          Poly/ML instead of raising `Overflow` under MLton's fixed-width `int`.
-          `2147483647` is a fixed literal, not `Int.maxInt` (NONE on Poly/ML). *)
+       (* Fixity precedence: SML'97 allows a single decimal digit. Checking the
+          spelling (rather than converting it) means a malformed oversized one
+          cannot overflow `int`. *)
        val prec = case peek () of
                       Token.INT s =>
-                        (adv (); case IntInf.fromString s of
-                                     SOME n => if n >= 0 andalso n <= 2147483647
-                                               then IntInf.toInt n else 0
-                                   | NONE => 0)
+                        if String.size s = 1
+                        then (adv (); Char.ord (String.sub (s, 0)) - Char.ord #"0")
+                        else raise Parse ("fixity precedence must be a digit 0-9, got "
+                                          ^ s)
                     | _ => 0
        fun loop acc =
          case peek () of
-             Token.ID s => (adv (); loop (s :: acc))
+             Token.ID s => (unqualified s; adv (); loop (s :: acc))
            | Token.EQUALS => (adv (); loop ("=" :: acc))
            | _ => List.rev acc
        val ids = loop []
@@ -765,7 +842,7 @@ struct
      let
        fun loop acc =
          case peek () of
-             Token.ID s => (adv (); loop (s :: acc))
+             Token.ID s => (unqualified s; adv (); loop (s :: acc))
            | Token.EQUALS => (adv (); loop ("=" :: acc))
            | _ => List.rev acc
        val ids = loop []
@@ -804,15 +881,16 @@ struct
         case peek () of
             Token.STRUCT =>
               (adv ();
-               let val ds = parseDecs (fn t => t = Token.END)
+               let val ds = scoped (fn () => parseDecs (fn t => t = Token.END))
                in expect Token.END; StrStruct ds end)
           | Token.LET =>
               (adv ();
-               let val ds = parseDecs (fn t => t = Token.IN)
-               in expect Token.IN;
-                  let val se = strexp ()
-                  in expect Token.END; StrLet (ds, se) end
-               end)
+               scoped (fn () =>
+                 let val ds = parseDecs (fn t => t = Token.IN)
+                 in expect Token.IN;
+                    let val se = strexp ()
+                    in expect Token.END; StrLet (ds, se) end
+                 end))
           | Token.ID s =>
               (adv ();
                case peek () of
@@ -821,7 +899,8 @@ struct
                       let
                         val arg =
                           if startsDec (peek ()) then
-                            StrStruct (parseDecs (fn t => t = Token.RPAREN))
+                            StrStruct (scoped (fn () =>
+                              parseDecs (fn t => t = Token.RPAREN)))
                           else strexp ()
                       in expect Token.RPAREN; StrApp (s, arg) end)
                  | _ => StrId s)
@@ -868,7 +947,7 @@ struct
               (adv (); expect Token.TYPE;
                let
                  val tvs = parseTyvarSeq ()
-                 val nm = parseTyConName ()
+                 val nm = parseLongTyCon ()
                  val _ = expect Token.EQUALS
                  val t = ty ()
                in loop (SigWhere (se, [(tvs, nm, t)])) end)
@@ -918,6 +997,9 @@ struct
            in
              if allDef then
                mk lo (SpecTypeDef (List.map (fn (tv, n, x) => (tv, n, valOf x)) bs))
+             else if List.exists (fn (_, _, x) => Option.isSome x) bs then
+               failAt { lo = lo, hi = prevHi () }
+                 "type specification mixes abstract and defined types"
              else mk lo (SpecType (List.map (fn (tv, n, _) => (tv, n)) bs))
            end)
       | Token.EQTYPE =>
@@ -996,6 +1078,7 @@ struct
     (toksRef := Vector.fromList (List.map (fn (t, _) => t) ptokens);
      spansRef := Vector.fromList (List.map (fn (_, sp) => sp) ptokens);
      posRef := 0;
+     failSpanRef := NONE;
      fixityRef := defaultFixity)
 
   fun parse ptokens =
@@ -1008,6 +1091,17 @@ struct
     end
 
   fun parseString s = parse (Lexer.tokenize s)
+
+  fun parseStringResult s =
+    case Lexer.tokenizeResult s of
+        Lexer.Error { message, span } =>
+          Error { message = message, span = span, lexical = true }
+      | Lexer.Tokens toks =>
+          Ok (parse toks)
+          handle Parse msg =>
+            Error { message = msg, lexical = false,
+                    span = case !failSpanRef of SOME sp => sp
+                                              | NONE => curSpan () }
 
   fun parseExp s =
     let
